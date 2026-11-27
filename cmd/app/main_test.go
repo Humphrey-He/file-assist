@@ -128,8 +128,8 @@ func TestHTMLView(t *testing.T) {
 		return root
 	}, nsgotest.Size(1240, 800))
 
-	// 点 HTML 按钮：按文本定位并按下。
-	app.Press("text:HTML")
+	// 点右栏的 HTML 模式按钮；格式筛选和结果卡片里也有 HTML 字样，按 id 定位。
+	app.Press("id:mode-html")
 	// 切换后右栏应出现 html 文档的正文；这里只确认没有崩溃且视图树还在。
 	if len(app.Query(`text:/[\s\S]/`)) == 0 {
 		t.Fatal("no text after HTML switch")
@@ -260,7 +260,7 @@ func TestResultPanesScroll(t *testing.T) {
 		}
 	}
 
-	app.Scroll(`text:/\[(md|html|docx)\]/ >> nth=0`, 600)
+	app.Scroll(`text:MD >> nth=0`, 600)
 	moved := false
 	for _, p := range panes {
 		if p.Offset.Y > 0 {
@@ -300,5 +300,32 @@ func TestWorkplaceBar(t *testing.T) {
 	app.Press("text:新建")
 	if store.Active != "面试库" || len(store.List) != 1 {
 		t.Fatal("empty name should not create a workplace")
+	}
+}
+
+// TestVisualBase 确认 P0 的视觉元素真的渲染出来：空状态文案、格式徽标、
+// 以及结果卡片的等宽路径。
+func TestVisualBase(t *testing.T) {
+	chunks := []imdex.Chunk{{
+		Path: "notes/redis.md", Format: "md", Hash: "h1",
+		Section: "Redis 持久化", Body: "RDB 与 AOF 两种方式", Line: 3,
+	}}
+	ix := imdex.NewIndex(chunks)
+
+	empty := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		return testRootView(cx, &deckState{ix: ix, chunks: chunks}, "")
+	}, nsgotest.Size(1240, 800))
+	if !strings.Contains(empty.Dump(), "在上方输入关键词开始检索") {
+		t.Fatal("idle empty state not rendered")
+	}
+
+	filled := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		return testRootView(cx, &deckState{ix: ix, chunks: chunks}, "Redis")
+	}, nsgotest.Size(1240, 800))
+	dump := filled.Dump()
+	for _, want := range []string{"MD", "Redis 持久化", "notes/redis.md:3"} {
+		if !strings.Contains(dump, want) {
+			t.Fatalf("result card missing %q:/n%s", want, dump)
+		}
 	}
 }

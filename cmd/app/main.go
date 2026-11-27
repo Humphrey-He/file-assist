@@ -63,6 +63,79 @@ func colors(cx *core.Scope) uiColors {
 	}
 }
 
+// uiTokens 把字号、间距、圆角和交互态收敛到一处。颜色仍从 Palette 派生，
+// 因此系统切深浅色时无需改代码；尺寸是刻好的刻度，不再散落在各处。
+type uiTokens struct {
+	fsCaption, fsMeta, fsBody, fsTitle, fsHero core.Points
+	sp1, sp2, sp3, sp4                         core.Points
+	rSm, rMd, rLg                              core.Points
+	hair                                       core.Points
+	hover, hoverStrong, press                  core.Color
+	chip                                       map[string]core.Color
+}
+
+func tokens(cx *core.Scope) uiTokens {
+	p := cx.Palette()
+	return uiTokens{
+		fsCaption: 11, fsMeta: 12, fsBody: 13, fsTitle: 14, fsHero: 16,
+		sp1: 2, sp2: 4, sp3: 8, sp4: 14,
+		rSm: 5, rMd: 6, rLg: 10,
+		hair:        1,
+		hover:       ui.Alpha(p.Text, 0.055),
+		hoverStrong: ui.Alpha(p.Accent, 0.22),
+		press:       ui.Alpha(p.Text, 0.11),
+		chip: map[string]core.Color{
+			"md": p.Success, "html": p.Accent, "docx": p.Warning, "doc": p.TextMuted,
+		},
+	}
+}
+
+// interactive 给可点击视图补 hover 与按下反馈；selected 决定 hover 时保留哪种底色。
+func interactive(s core.Style, t uiTokens, selected bool) core.Style {
+	bg := t.hover
+	if selected {
+		bg = t.hoverStrong
+	}
+	s.Hover = &core.Style{Background: bg}
+	s.Active = &core.Style{Transform: core.Transform{Scale: 0.97}, Background: t.press}
+	return s
+}
+
+// emptyIcon 是空状态用的线条图形：圆角方框加一条内嵌横线。
+func emptyIcon(t uiTokens, color core.Color) core.Node {
+	return core.View{
+		Style: core.Style{Direction: core.Column, AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter,
+			Padding: core.All(t.sp1), Gap: 5},
+		Children: []core.Node{
+			core.View{Style: core.Style{Width: core.Pt(26), Height: core.Pt(26), CornerRadius: t.rMd,
+				BorderWidth: 1.5, BorderColor: color}},
+			core.View{Style: core.Style{Width: core.Pt(14), Height: core.Pt(2), CornerRadius: t.rSm, Background: color}},
+		},
+	}
+}
+
+// emptyState 区分「未输入 / 无结果 / 格式不支持」三种空状态。
+func emptyState(cx *core.Scope, kind, msg string) core.Node {
+	t, c := tokens(cx), colors(cx)
+	icon := c.muted
+	if kind == "idle" {
+		icon = c.accent
+	}
+	if kind == "doc" {
+		icon = c.warnText
+	}
+	return core.View{
+		Style: core.Style{Width: core.Pct(100), Direction: core.Column, AlignItems: core.AlignCenter,
+			JustifyContent: core.JustifyCenter, Padding: core.All(t.sp4), Gap: 10},
+		Children: []core.Node{
+			emptyIcon(t, icon),
+			core.Text{Content: msg, Style: core.Style{
+				FontSize: t.fsMeta, Color: c.muted, TextAlign: core.TextAlignCenter,
+			}},
+		},
+	}
+}
+
 // deckState 是当前工作区加载好的索引；切换工作区时整体替换。
 type deckState struct {
 	ix     *imdex.Index
@@ -192,15 +265,16 @@ func rootHost(cx *core.Scope, store *workplaces.Store, initialState *deckState, 
 
 // shortcutFooter 是常驻的键盘流提示，放在窗口底部，按主题取色。
 func shortcutFooter(cx *core.Scope) core.Node {
+	t := tokens(cx)
 	return core.View{
 		StyleFunc: func() core.Style {
 			c := colors(cx)
-			return core.Style{Width: core.Pct(100), Padding: core.Symmetric(5, 12), Background: c.side}
+			return core.Style{Width: core.Pct(100), Padding: core.Symmetric(t.sp2, t.sp3), Background: c.side}
 		},
 		Children: []core.Node{core.Text{
 			Content: "Ctrl+K 搜索   ↑↓ 选择   Enter 读全文   Esc 清空   Tab 切栏",
 			StyleFunc: func() core.Style {
-				return core.Style{FontSize: 11, Color: colors(cx).muted}
+				return core.Style{FontSize: t.fsCaption, Color: colors(cx).muted}
 			},
 		}},
 	}
@@ -446,6 +520,7 @@ func rootView(cx *core.Scope, store *workplaces.Store, state *core.Signal[*deckS
 // topBar 把搜索框放在主位：左侧工作区选择器，中间大搜索框，右侧状态；
 // 工作区的新建 / 添加文件夹收进「工作区管理」折叠面板，默认不占空间。
 func topBar(cx *core.Scope, store *workplaces.Store, state *core.Signal[*deckState], status *core.Signal[string], reload func([]string), query *core.Signal[string], onQuery func(string), searchRef *core.Ref) core.Node {
+	t := tokens(cx)
 	newName := core.NewSignal(cx, "")
 	newRoot := core.NewSignal(cx, "")
 	active := core.NewSignal(cx, store.Active)
@@ -455,12 +530,13 @@ func topBar(cx *core.Scope, store *workplaces.Store, state *core.Signal[*deckSta
 		return core.View{
 			OnPress: func(core.PressEvent) { fn() },
 			StyleFunc: func() core.Style {
-				return core.Style{Padding: core.Symmetric(5, 12), CornerRadius: 5, Background: colors(cx).accent}
+				return interactive(core.Style{Padding: core.Symmetric(t.sp2, t.sp3+4),
+					CornerRadius: t.rSm, Background: colors(cx).accent}, t, true)
 			},
 			Children: []core.Node{core.Text{
 				Content: label,
 				StyleFunc: func() core.Style {
-					return core.Style{FontSize: 11, Color: colors(cx).accentText}
+					return core.Style{FontSize: t.fsCaption, Color: colors(cx).accentText}
 				},
 			}},
 		}
@@ -471,9 +547,9 @@ func topBar(cx *core.Scope, store *workplaces.Store, state *core.Signal[*deckSta
 			StyleFunc: func() core.Style {
 				c := colors(cx)
 				return core.Style{
-					Width: core.Pct(100), Direction: core.Row, Gap: 6,
+					Width: core.Pct(100), Direction: core.Row, Gap: t.sp2,
 					AlignItems: core.AlignCenter, Background: c.side,
-					Padding: core.Symmetric(8, 8),
+					Padding: core.Symmetric(t.sp3, t.sp3),
 				}
 			},
 			Children: []core.Node{
@@ -512,8 +588,8 @@ func topBar(cx *core.Scope, store *workplaces.Store, state *core.Signal[*deckSta
 		},
 		Children: []core.Node{
 			core.View{
-				Style: core.Style{Width: core.Pct(100), Direction: core.Row, Gap: 10,
-					AlignItems: core.AlignCenter, Padding: core.Symmetric(8, 12)},
+				Style: core.Style{Width: core.Pct(100), Direction: core.Row, Gap: t.sp3 + 2,
+					AlignItems: core.AlignCenter, Padding: core.Symmetric(t.sp3, t.sp3+4)},
 				Children: []core.Node{
 					core.View{Style: core.Style{Width: core.Pt(150)}, Children: []core.Node{ui.Select[string]{
 						OptionsFunc: func() []ui.Option[string] {
@@ -531,20 +607,25 @@ func topBar(cx *core.Scope, store *workplaces.Store, state *core.Signal[*deckSta
 							}
 						},
 						Placeholder: "选择工作区",
-						Style:       core.Style{Width: core.Pct(100), FontSize: 12},
+						Style:       core.Style{Width: core.Pct(100), FontSize: t.fsMeta},
 					}}},
 					core.View{
 						Style: core.Style{FlexGrow: 1, FlexShrink: 1, FlexBasis: core.Pt(0)},
 						Children: []core.Node{ui.Input{
 							Value: query.Get, OnChange: onQuery, Ref: searchRef, AutoFocus: true,
 							Placeholder: "搜索：分布式事务 / GMP / Redis 持久化 …  \"精确短语\"  -排除  tag:标签  fmt:html",
-							Style:       core.Style{FontSize: 14},
+							// 只覆盖表面与字号，不碰 BorderColor：ui.Input 自带的
+							// 聚焦 accent 描边由此保留。
+							StyleFunc: func() core.Style {
+								return core.Style{FontSize: t.fsTitle, Height: core.Pt(34),
+									Background: colors(cx).surface, CornerRadius: t.rMd}
+							},
 						}},
 					},
 					core.Text{
 						ContentFunc: status.Get,
 						StyleFunc: func() core.Style {
-							return core.Style{FontSize: 11, Color: colors(cx).warnText}
+							return core.Style{FontSize: t.fsCaption, Color: colors(cx).warnText}
 						},
 					},
 					core.View{
@@ -555,7 +636,8 @@ func topBar(cx *core.Scope, store *workplaces.Store, state *core.Signal[*deckSta
 							if manage.Get() {
 								bg = c.picked
 							}
-							return core.Style{Padding: core.Symmetric(5, 9), CornerRadius: 5, Background: bg}
+							return interactive(core.Style{Padding: core.Symmetric(t.sp2, t.sp2+5),
+								CornerRadius: t.rSm, Background: bg}, t, manage.Get())
 						},
 						Children: []core.Node{core.Text{
 							ContentFunc: func() string {
@@ -565,7 +647,7 @@ func topBar(cx *core.Scope, store *workplaces.Store, state *core.Signal[*deckSta
 								return "工作区管理 ▾"
 							},
 							StyleFunc: func() core.Style {
-								return core.Style{FontSize: 11, Color: colors(cx).muted}
+								return core.Style{FontSize: t.fsCaption, Color: colors(cx).muted}
 							},
 						}},
 					},
@@ -610,62 +692,64 @@ func pickHighlight(q, body string) string {
 
 // sidePanel 是左栏：一级目录当标签，点一下过滤结果。
 func sidePanel(cx *core.Scope, chunks []imdex.Chunk, tag *core.Signal[string], centerMode *core.Signal[string], onPick func(string)) core.Node {
+	tk := tokens(cx)
 	tags := topTags(chunks, 15)
 
 	items := []core.Node{
 		core.Text{
 			Content: "工作模式",
 			StyleFunc: func() core.Style {
-				return core.Style{FontSize: 12, Color: colors(cx).muted, Padding: core.All(8)}
+				return core.Style{FontSize: tk.fsMeta, Color: colors(cx).muted, Padding: core.Symmetric(tk.sp3, tk.sp3)}
 			},
 		},
 		modeButton(cx, "检索", "search", centerMode),
 		modeButton(cx, "JD 匹配", "jd", centerMode),
 		core.View{
 			StyleFunc: func() core.Style {
-				return core.Style{Height: core.Pt(1), Background: colors(cx).line, Margin: core.All(4)}
+				return core.Style{Height: core.Pt(1), Background: colors(cx).line, Margin: core.Symmetric(tk.sp2, tk.sp3)}
 			},
 		},
 		core.Text{
 			Content: "标签",
 			StyleFunc: func() core.Style {
-				return core.Style{FontSize: 12, Color: colors(cx).muted, Padding: core.All(8)}
+				return core.Style{FontSize: tk.fsMeta, Color: colors(cx).muted, Padding: core.Symmetric(tk.sp3, tk.sp3)}
 			},
 		},
 		core.View{
 			OnPress: func(core.PressEvent) { onPick("") },
 			StyleFunc: func() core.Style {
 				c := colors(cx)
+				on := tag.Get() == ""
 				bg := c.surface
-				fg := c.text
-				if tag.Get() == "" {
-					bg, fg = c.picked, c.accent
+				if on {
+					bg = c.picked
 				}
-				return core.Style{Padding: core.All(8), CornerRadius: 6, Background: bg, Color: fg, FontSize: 13}
+				return interactive(core.Style{Padding: core.Symmetric(tk.sp2, tk.sp3),
+					CornerRadius: tk.rMd, Background: bg}, tk, on)
 			},
 			Children: []core.Node{core.Text{Content: "全部", StyleFunc: func() core.Style {
 				c := colors(cx)
-				return core.Style{FontSize: 13, Color: func() core.Color {
-					if tag.Get() == "" {
-						return c.accent
-					}
-					return c.text
-				}()}
+				fg := c.text
+				if tag.Get() == "" {
+					fg = c.accent
+				}
+				return core.Style{FontSize: tk.fsBody, Color: fg}
 			}}},
 		},
 	}
 
-	for _, t := range tags {
-		name := t
+	for _, name := range tags {
 		items = append(items, core.View{
 			OnPress: func(core.PressEvent) { onPick(name) },
 			StyleFunc: func() core.Style {
 				c := colors(cx)
+				on := tag.Get() == name
 				bg := c.surface
-				if tag.Get() == name {
+				if on {
 					bg = c.picked
 				}
-				return core.Style{Padding: core.All(8), CornerRadius: 6, Background: bg}
+				return interactive(core.Style{Padding: core.Symmetric(tk.sp2, tk.sp3),
+					CornerRadius: tk.rMd, Background: bg}, tk, on)
 			},
 			Children: []core.Node{core.Text{
 				ContentFunc: func() string { return name }, MaxLines: 1,
@@ -675,7 +759,7 @@ func sidePanel(cx *core.Scope, chunks []imdex.Chunk, tag *core.Signal[string], c
 					if tag.Get() == name {
 						fg = c.accent
 					}
-					return core.Style{FontSize: 13, Color: fg}
+					return core.Style{FontSize: tk.fsBody, Color: fg}
 				},
 			}},
 		})
@@ -686,7 +770,7 @@ func sidePanel(cx *core.Scope, chunks []imdex.Chunk, tag *core.Signal[string], c
 			c := colors(cx)
 			return core.Style{
 				Width: core.Pt(sideWidth), Height: core.Pct(100),
-				Background: c.side, Padding: core.All(10), Gap: 2,
+				Background: c.side, Padding: core.All(tk.sp3 + 2), Gap: tk.sp1,
 			}
 		},
 		Children: items,
@@ -695,15 +779,18 @@ func sidePanel(cx *core.Scope, chunks []imdex.Chunk, tag *core.Signal[string], c
 
 // modeButton 是左栏的工作模式切换：检索 / JD 匹配。
 func modeButton(cx *core.Scope, label, key string, mode *core.Signal[string]) core.Node {
+	tk := tokens(cx)
 	return core.View{
 		OnPress: func(core.PressEvent) { mode.Set(key) },
 		StyleFunc: func() core.Style {
 			c := colors(cx)
+			on := mode.Get() == key
 			bg := c.surface
-			if mode.Get() == key {
+			if on {
 				bg = c.picked
 			}
-			return core.Style{Padding: core.All(8), CornerRadius: 6, Background: bg}
+			return interactive(core.Style{Padding: core.Symmetric(tk.sp2, tk.sp3),
+				CornerRadius: tk.rMd, Background: bg}, tk, on)
 		},
 		Children: []core.Node{core.Text{
 			Content: label,
@@ -713,7 +800,7 @@ func modeButton(cx *core.Scope, label, key string, mode *core.Signal[string]) co
 				if mode.Get() == key {
 					fg = c.accent
 				}
-				return core.Style{FontSize: 13, Color: fg}
+				return core.Style{FontSize: tk.fsBody, FontWeight: core.FontWeightSemibold, Color: fg}
 			},
 		}},
 	}
@@ -721,6 +808,7 @@ func modeButton(cx *core.Scope, label, key string, mode *core.Signal[string]) co
 
 // jdPanel 是中栏的 JD 匹配模式：粘贴 JD → 逐条命中矩阵 → 点条目看证据。
 func jdPanel(cx *core.Scope, jdText *core.Signal[string], jdItems *core.Signal[*jdBatch], onJD func(string), onPick func(int)) core.Node {
+	t := tokens(cx)
 	summary := func() string {
 		items := jdItems.Get().items
 		if len(items) == 0 {
@@ -742,14 +830,14 @@ func jdPanel(cx *core.Scope, jdText *core.Signal[string], jdItems *core.Signal[*
 		StyleFunc: func() core.Style {
 			return core.Style{
 				FlexGrow: centerGrow, FlexShrink: 1, Height: core.Pct(100),
-				Padding: core.All(14), Gap: 8, Background: colors(cx).bg,
+				Padding: core.All(t.sp4), Gap: t.sp3, Background: colors(cx).bg,
 			}
 		},
 		Children: []core.Node{
 			core.Text{
 				Content: "JD 匹配",
 				StyleFunc: func() core.Style {
-					return core.Style{FontSize: 15, Color: colors(cx).text}
+					return core.Style{FontSize: t.fsHero, FontWeight: core.FontWeightSemibold, Color: colors(cx).text}
 				},
 			},
 			ui.Input{
@@ -762,19 +850,20 @@ func jdPanel(cx *core.Scope, jdText *core.Signal[string], jdItems *core.Signal[*
 			core.View{
 				OnPress: func(core.PressEvent) { onJD(jdText.Get()) },
 				StyleFunc: func() core.Style {
-					return core.Style{Padding: core.Symmetric(6, 12), CornerRadius: 5, Background: colors(cx).accent}
+					return interactive(core.Style{Padding: core.Symmetric(t.sp2, t.sp3),
+						CornerRadius: t.rSm, Background: colors(cx).accent}, t, true)
 				},
 				Children: []core.Node{core.Text{
 					Content: "开始匹配",
 					StyleFunc: func() core.Style {
-						return core.Style{FontSize: 12, Color: colors(cx).accentText}
+						return core.Style{FontSize: t.fsMeta, Color: colors(cx).accentText}
 					},
 				}},
 			},
 			core.Text{
 				ContentFunc: summary,
 				StyleFunc: func() core.Style {
-					return core.Style{FontSize: 12, Color: colors(cx).muted}
+					return core.Style{FontSize: t.fsMeta, Color: colors(cx).muted}
 				},
 			},
 			core.View{
@@ -782,14 +871,9 @@ func jdPanel(cx *core.Scope, jdText *core.Signal[string], jdItems *core.Signal[*
 				Children: []core.Node{core.List{
 					Count:         func() int { return len(jdItems.Get().items) },
 					EstimatedSize: rowEstimate,
-					Gap:           2,
+					Gap:           t.sp1,
 					Key:           func(i int) any { return i },
-					Empty: core.Text{
-						Content: "粘贴 JD 后点「开始匹配」，结果按硬命中 / 弱命中 / 缺口逐条列出",
-						StyleFunc: func() core.Style {
-							return core.Style{FontSize: 12, Color: colors(cx).muted, Padding: core.All(16)}
-						},
-					},
+					Empty:         emptyState(cx, "idle", "粘贴 JD 后点「开始匹配」"),
 					Row: func(cx *core.Scope, row core.ListRow) core.Node {
 						return jdRow(cx, jdItems, onPick, row.Index())
 					},
@@ -801,6 +885,7 @@ func jdPanel(cx *core.Scope, jdText *core.Signal[string], jdItems *core.Signal[*
 
 // jdRow 是命中矩阵里的一条：判定色标 + 要求 + 证据位置。
 func jdRow(cx *core.Scope, items *core.Signal[*jdBatch], onPick func(int), i int) core.Node {
+	t := tokens(cx)
 	text := func() string {
 		all := items.Get().items
 		if i < 0 || i >= len(all) {
@@ -852,20 +937,26 @@ func jdRow(cx *core.Scope, items *core.Signal[*jdBatch], onPick func(int), i int
 	return core.View{
 		OnPress: func(core.PressEvent) { onPick(i) },
 		StyleFunc: func() core.Style {
-			return core.Style{Padding: core.All(8), CornerRadius: 6, Gap: 3, Background: colors(cx).surface}
+			return interactive(core.Style{Padding: core.Symmetric(t.sp2, t.sp3), CornerRadius: t.rMd,
+				Gap: t.sp1, Background: colors(cx).surface}, t, false)
 		},
 		Children: []core.Node{
 			core.View{
-				Style: core.Style{Direction: core.Row, Gap: 6},
+				Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: t.sp2},
 				Children: []core.Node{
-					core.Text{ContentFunc: verdict, StyleFunc: func() core.Style {
-						return core.Style{FontSize: 11, Color: badgeColor()}
+					core.View{StyleFunc: func() core.Style {
+						return core.Style{Padding: core.Symmetric(t.sp1, t.sp2+2), CornerRadius: t.rSm,
+							Background: ui.Alpha(badgeColor(), 0.14)}
+					}, Children: []core.Node{core.Text{ContentFunc: verdict, StyleFunc: func() core.Style {
+						return core.Style{FontSize: t.fsCaption, FontWeight: core.FontWeightSemibold, Color: badgeColor()}
+					}}}},
+					core.Text{ContentFunc: text, MaxLines: 2, Style: core.Style{
+						FontSize: t.fsBody, Color: colors(cx).text, LineHeight: 18,
 					}},
-					core.Text{ContentFunc: text, MaxLines: 2, Style: core.Style{FontSize: 13, Color: colors(cx).text, LineHeight: 18}},
 				},
 			},
 			core.Text{ContentFunc: where, MaxLines: 1, StyleFunc: func() core.Style {
-				return core.Style{FontSize: 11, Color: colors(cx).muted}
+				return core.Style{FontSize: t.fsCaption, FontFamily: core.FontMonospace, Color: colors(cx).muted}
 			}},
 		},
 	}
@@ -882,6 +973,7 @@ func truncate(s string, n int) string {
 // centerPanel 是中栏：格式筛选、复习提示、标题命中 / 正文命中上下两栏。
 // 搜索框已在顶栏，这里只负责结果。两栏共用 sel，点任意一条都会送进右栏。
 func centerPanel(cx *core.Scope, query, format *core.Signal[string], fold *core.Signal[bool], hits *core.Signal[*hitBatch], sel *core.Signal[int], outline *core.Signal[string], reviewHint string, onFormat func(string), onFold func(), onReview func(), titleRef, bodyRef *core.Ref) core.Node {
+	t := tokens(cx)
 	// indices 返回某一组在 hits.items 里的原始下标，保证两栏共用同一个 sel。
 	indices := func(title bool) []int {
 		hs := hits.Get().items
@@ -897,11 +989,11 @@ func centerPanel(cx *core.Scope, query, format *core.Signal[string], fold *core.
 	// 列表自己带滚动视口，但必须给它确定的高度：直接放进 flex 容器时会被
 	// 内容撑开，滚不动。这里让 Scroll 本身当 flex child（FlexGrow 分到确定
 	// 高度），列表用 ListViewportParent 跟着这个视口滚动。
-	resultList := func(title bool, grow float32, ref *core.Ref, empty string) core.Node {
+	resultList := func(title bool, grow float32, ref *core.Ref, emptyKind, empty string) core.Node {
 		return core.Scroll{
 			Style: core.Style{
 				FlexGrow: grow, FlexShrink: 1, FlexBasis: core.Pt(0), Width: core.Pct(100),
-				CornerRadius: 6,
+				CornerRadius: t.rMd,
 			},
 			StyleFunc: func() core.Style {
 				c := colors(cx)
@@ -916,7 +1008,7 @@ func centerPanel(cx *core.Scope, query, format *core.Signal[string], fold *core.
 				Ref:           ref,
 				Count:         func() int { return len(indices(title)) },
 				EstimatedSize: rowEstimate,
-				Gap:           2,
+				Gap:           t.sp1,
 				Key: func(i int) any {
 					is := indices(title)
 					if i < 0 || i >= len(is) {
@@ -924,12 +1016,7 @@ func centerPanel(cx *core.Scope, query, format *core.Signal[string], fold *core.
 					}
 					return rowKey(hits.Get().items, is[i])
 				},
-				Empty: core.Text{
-					Content: empty,
-					StyleFunc: func() core.Style {
-						return core.Style{FontSize: 12, Color: colors(cx).muted, Padding: core.All(14)}
-					},
-				},
+				Empty: emptyState(cx, emptyKind, empty),
 				Row: func(cx *core.Scope, row core.ListRow) core.Node {
 					is := indices(title)
 					i := row.Index()
@@ -942,21 +1029,22 @@ func centerPanel(cx *core.Scope, query, format *core.Signal[string], fold *core.
 		}
 	}
 
-	bodyEmpty := func() string {
+	bodyEmpty := func() (string, string) {
 		if strings.TrimSpace(query.Get()) == "" {
-			return "在上方输入关键词开始检索"
+			return "idle", "在上方输入关键词开始检索"
 		}
 		if format.Get() == "doc" {
-			return "旧版 .doc 暂不支持解析，请先转成 .docx"
+			return "doc", "旧版 .doc 暂不支持解析，请先转成 .docx"
 		}
-		return "没有正文命中，换个说法或格式试试"
+		return "none", "没有正文命中，换个说法或格式试试"
 	}
+	emptyKind, emptyMsg := bodyEmpty()
 
 	return core.View{
 		StyleFunc: func() core.Style {
 			return core.Style{
 				FlexGrow: centerGrow, FlexShrink: 1, Height: core.Pct(100),
-				Padding: core.All(14), Gap: 8, Background: colors(cx).bg,
+				Padding: core.All(t.sp4), Gap: t.sp3, Background: colors(cx).bg,
 			}
 		},
 		Children: []core.Node{
@@ -970,18 +1058,19 @@ func centerPanel(cx *core.Scope, query, format *core.Signal[string], fold *core.
 					return fmt.Sprintf("标题 %d · 正文 %d", t, b)
 				},
 				StyleFunc: func() core.Style {
-					return core.Style{FontSize: 12, Color: colors(cx).muted}
+					return core.Style{FontSize: t.fsMeta, Color: colors(cx).muted}
 				},
 			},
 			core.View{
 				OnPress: func(core.PressEvent) { onReview() },
 				StyleFunc: func() core.Style {
-					return core.Style{Padding: core.Symmetric(4, 8), CornerRadius: 5, Background: colors(cx).warnBg}
+					return interactive(core.Style{Padding: core.Symmetric(t.sp2, t.sp3),
+						CornerRadius: t.rSm, Background: colors(cx).warnBg}, t, false)
 				},
 				Children: []core.Node{core.Text{
 					Content: reviewHint,
 					StyleFunc: func() core.Style {
-						return core.Style{FontSize: 11, Color: colors(cx).warnText}
+						return core.Style{FontSize: t.fsCaption, Color: colors(cx).warnText}
 					},
 				}},
 			},
@@ -990,25 +1079,26 @@ func centerPanel(cx *core.Scope, query, format *core.Signal[string], fold *core.
 					return fmt.Sprintf("标题匹配 · %d 条（优先看）", len(indices(true)))
 				},
 				StyleFunc: func() core.Style {
-					return core.Style{FontSize: 12, Color: colors(cx).accent, Padding: core.Symmetric(2, 4)}
+					return core.Style{FontSize: t.fsMeta, Color: colors(cx).accent, Padding: core.Symmetric(t.sp1, t.sp2)}
 				},
 			},
-			resultList(true, 3, titleRef, "没有标题匹配，看下面正文命中"),
+			resultList(true, 3, titleRef, "none", "没有标题匹配，看下面正文命中"),
 			core.Text{
 				ContentFunc: func() string {
 					return fmt.Sprintf("正文匹配 · %d 条（次要）", len(indices(false)))
 				},
 				StyleFunc: func() core.Style {
-					return core.Style{FontSize: 12, Color: colors(cx).muted, Padding: core.Symmetric(2, 4)}
+					return core.Style{FontSize: t.fsMeta, Color: colors(cx).muted, Padding: core.Symmetric(t.sp1, t.sp2)}
 				},
 			},
-			resultList(false, 2, bodyRef, bodyEmpty()),
+			resultList(false, 2, bodyRef, emptyKind, emptyMsg),
 		},
 	}
 }
 
 // formatSwitch 是中栏的格式筛选：全部 / md / html / docx / doc，外加折叠开关。
 func formatSwitch(cx *core.Scope, format *core.Signal[string], fold *core.Signal[bool], onPick func(string), onFold func()) core.Node {
+	t := tokens(cx)
 	items := []core.Node{}
 	for _, f := range []struct{ key, label string }{
 		{"", "全部"}, {"md", "md"}, {"html", "html"}, {"docx", "docx"}, {"doc", "doc"},
@@ -1018,12 +1108,13 @@ func formatSwitch(cx *core.Scope, format *core.Signal[string], fold *core.Signal
 			OnPress: func(core.PressEvent) { onPick(key) },
 			StyleFunc: func() core.Style {
 				c := colors(cx)
+				on := format.Get() == key
 				bg := c.side
-				fg := c.muted
-				if format.Get() == key {
-					bg, fg = c.picked, c.accent
+				if on {
+					bg = c.picked
 				}
-				return core.Style{Padding: core.Symmetric(4, 9), CornerRadius: 5, Background: bg, Color: fg, FontSize: 11}
+				return interactive(core.Style{Padding: core.Symmetric(t.sp2, t.sp2+5),
+					CornerRadius: t.rSm, Background: bg}, t, on)
 			},
 			Children: []core.Node{core.Text{
 				Content: label,
@@ -1033,7 +1124,7 @@ func formatSwitch(cx *core.Scope, format *core.Signal[string], fold *core.Signal
 					if format.Get() == key {
 						fg = c.accent
 					}
-					return core.Style{FontSize: 11, Color: fg}
+					return core.Style{FontSize: t.fsCaption, Color: fg}
 				},
 			}},
 		})
@@ -1046,7 +1137,8 @@ func formatSwitch(cx *core.Scope, format *core.Signal[string], fold *core.Signal
 			if fold.Get() {
 				bg = c.picked
 			}
-			return core.Style{Padding: core.Symmetric(4, 9), CornerRadius: 5, Background: bg}
+			return interactive(core.Style{Padding: core.Symmetric(t.sp2, t.sp2+5),
+				CornerRadius: t.rSm, Background: bg}, t, fold.Get())
 		},
 		Children: []core.Node{core.Text{
 			ContentFunc: func() string {
@@ -1056,11 +1148,11 @@ func formatSwitch(cx *core.Scope, format *core.Signal[string], fold *core.Signal
 				return "展开全部"
 			},
 			StyleFunc: func() core.Style {
-				return core.Style{FontSize: 11, Color: colors(cx).muted}
+				return core.Style{FontSize: t.fsCaption, Color: colors(cx).muted}
 			},
 		}},
 	})
-	return core.View{Style: core.Style{Direction: core.Row, Gap: 4}, Children: items}
+	return core.View{Style: core.Style{Direction: core.Row, Gap: t.sp2}, Children: items}
 }
 
 func rowKey(hs []imdex.Hit, i int) any {
@@ -1070,8 +1162,10 @@ func rowKey(hs []imdex.Hit, i int) any {
 	return hs[i].Chunk.Hash
 }
 
-// hitRow 是结果卡片：小节标题 + 摘要 + 路径:行号，三段式层级。
+// hitRow 是结果卡片：格式徽标 + 加重标题 + 弱化摘要 + 等宽路径，
+// 选中态用左侧 3pt 指示条而不是整块换底色。
 func hitRow(cx *core.Scope, hits *core.Signal[*hitBatch], sel *core.Signal[int], outline *core.Signal[string], i int) core.Node {
+	t := tokens(cx)
 	pick := func() {
 		hs := hits.Get().items
 		if i >= 0 && i < len(hs) {
@@ -1079,24 +1173,33 @@ func hitRow(cx *core.Scope, hits *core.Signal[*hitBatch], sel *core.Signal[int],
 			sel.Set(i)
 		}
 	}
-	label := func() string {
+	chunk := func() *imdex.Chunk {
 		hs := hits.Get().items
-		if i >= 0 && i < len(hs) {
-			return fmt.Sprintf("[%s] %s", hs[i].Chunk.Format, hs[i].Chunk.Section)
+		if i < 0 || i >= len(hs) {
+			return nil
+		}
+		return &hs[i].Chunk
+	}
+	label := func() string {
+		if c := chunk(); c != nil {
+			return c.Section
 		}
 		return ""
 	}
-	snippet := func() string {
-		hs := hits.Get().items
-		if i < 0 || i >= len(hs) {
-			return ""
+	formatLabel := func() string {
+		if c := chunk(); c != nil && c.Format != "" {
+			return strings.ToUpper(c.Format)
 		}
-		return truncate(strings.Join(strings.Fields(hs[i].Chunk.Body), " "), 48)
+		return "TXT"
+	}
+	snippet := func() string {
+		if c := chunk(); c != nil {
+			return truncate(strings.Join(strings.Fields(c.Body), " "), 48)
+		}
+		return ""
 	}
 	where := func() string {
-		hs := hits.Get().items
-		if i >= 0 && i < len(hs) {
-			c := hs[i].Chunk
+		if c := chunk(); c != nil {
 			if c.Line > 0 {
 				return fmt.Sprintf("%s:%d", c.Path, c.Line)
 			}
@@ -1109,29 +1212,66 @@ func hitRow(cx *core.Scope, hits *core.Signal[*hitBatch], sel *core.Signal[int],
 		OnPress: func(core.PressEvent) { pick() },
 		StyleFunc: func() core.Style {
 			c := colors(cx)
-			bg := c.surface
-			if sel.Get() == i {
-				bg = c.picked
-			}
-			return core.Style{Padding: core.All(8), CornerRadius: 6, Background: bg, Gap: 3}
+			return interactive(core.Style{
+				Direction: core.Row, AlignItems: core.AlignStretch, Gap: t.sp2,
+				Padding: core.Symmetric(t.sp2, t.sp3), CornerRadius: t.rMd, Background: c.surface,
+			}, t, sel.Get() == i)
 		},
 		Children: []core.Node{
-			core.Text{
-				ContentFunc: label, MaxLines: 1,
-				StyleFunc: func() core.Style {
-					return core.Style{FontSize: 13, Color: colors(cx).text, LineHeight: 18}
-				},
-			},
-			core.Text{
-				ContentFunc: snippet, MaxLines: 1,
-				StyleFunc: func() core.Style {
-					return core.Style{FontSize: 11, Color: colors(cx).muted}
-				},
-			},
-			core.Text{
-				ContentFunc: where, MaxLines: 1,
-				StyleFunc: func() core.Style {
-					return core.Style{FontSize: 11, Color: colors(cx).accent}
+			core.View{StyleFunc: func() core.Style {
+				bg := ui.Alpha(colors(cx).accent, 0)
+				if sel.Get() == i {
+					bg = colors(cx).accent
+				}
+				return core.Style{Width: core.Pt(3), CornerRadius: 2, Background: bg}
+			}},
+			core.View{
+				Style: core.Style{Direction: core.Column, FlexGrow: 1, FlexShrink: 1, FlexBasis: core.Pt(0), Gap: t.sp1},
+				Children: []core.Node{
+					core.View{
+						Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: t.sp2},
+						Children: []core.Node{
+							core.View{
+								StyleFunc: func() core.Style {
+									fg := colors(cx).muted
+									if ch := chunk(); ch != nil {
+										fg = t.chip[ch.Format]
+									}
+									return core.Style{Padding: core.Symmetric(t.sp1, t.sp2+2),
+										CornerRadius: t.rSm, Background: ui.Alpha(fg, 0.14)}
+								},
+								Children: []core.Node{core.Text{
+									ContentFunc: formatLabel, MaxLines: 1,
+									StyleFunc: func() core.Style {
+										fg := colors(cx).muted
+										if ch := chunk(); ch != nil {
+											fg = t.chip[ch.Format]
+										}
+										return core.Style{FontSize: t.fsCaption, FontWeight: core.FontWeightSemibold, Color: fg}
+									},
+								}},
+							},
+							core.Text{
+								ContentFunc: label, MaxLines: 1,
+								Style: core.Style{FlexGrow: 1, FlexShrink: 1, FlexBasis: core.Pt(0)},
+								StyleFunc: func() core.Style {
+									c := colors(cx)
+									fg := c.text
+									if sel.Get() == i {
+										fg = c.accent
+									}
+									return core.Style{FontSize: t.fsBody, FontWeight: core.FontWeightSemibold,
+										Color: fg, LineHeight: 18}
+								},
+							},
+						},
+					},
+					core.Text{ContentFunc: snippet, MaxLines: 1, Style: core.Style{
+						FontSize: t.fsCaption, Color: colors(cx).muted,
+					}},
+					core.Text{ContentFunc: where, MaxLines: 1, Style: core.Style{
+						FontSize: t.fsCaption, FontFamily: core.FontMonospace, Color: colors(cx).accent,
+					}},
 				},
 			},
 		},
@@ -1336,21 +1476,24 @@ func isHTMLPath(p string) bool {
 
 // modeSwitch 是右栏视图切换：小节 / 全文 / HTML。
 func modeSwitch(cx *core.Scope, mode *core.Signal[string]) core.Node {
+	t := tokens(cx)
 	items := []core.Node{}
 	for _, m := range []struct{ key, label string }{
 		{"section", "小节"}, {"full", "全文"}, {"html", "HTML"},
 	} {
 		name, label := m.key, m.label
 		items = append(items, core.View{
+			TestID:  "mode-" + name,
 			OnPress: func(core.PressEvent) { mode.Set(name) },
 			StyleFunc: func() core.Style {
 				c := colors(cx)
+				on := mode.Get() == name
 				bg := c.surface
-				fg := c.muted
-				if mode.Get() == name {
-					bg, fg = c.picked, c.accent
+				if on {
+					bg = c.picked
 				}
-				return core.Style{Padding: core.Symmetric(4, 10), CornerRadius: 5, Background: bg, Color: fg, FontSize: 11}
+				return interactive(core.Style{Padding: core.Symmetric(t.sp2, t.sp3),
+					CornerRadius: t.rSm, Background: bg}, t, on)
 			},
 			Children: []core.Node{core.Text{
 				Content: label,
@@ -1360,12 +1503,12 @@ func modeSwitch(cx *core.Scope, mode *core.Signal[string]) core.Node {
 					if mode.Get() == name {
 						fg = c.accent
 					}
-					return core.Style{FontSize: 11, Color: fg}
+					return core.Style{FontSize: t.fsCaption, Color: fg}
 				},
 			}},
 		})
 	}
-	return core.View{Style: core.Style{Direction: core.Row, Gap: 4}, Children: items}
+	return core.View{Style: core.Style{Direction: core.Row, Gap: t.sp2}, Children: items}
 }
 
 // topTags 统计一级目录出现次数，取前 n 个。
