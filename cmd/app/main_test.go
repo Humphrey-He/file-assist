@@ -137,7 +137,7 @@ func TestHTMLView(t *testing.T) {
 	_ = target
 }
 
-// TestSplitResultPanes 中栏应把结果拆成上下两栏：标题匹配优先，正文匹配次要。
+// TestSplitResultPanes 中栏应把结果拆成两栏：正文匹配置顶优先，标题匹配次要。
 func TestSplitResultPanes(t *testing.T) {
 	root := "D:/面试用"
 	chunks, grams, _, err := imdex.Open(root, false)
@@ -225,6 +225,8 @@ func TestResultPanesScroll(t *testing.T) {
 	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
 		return testRootView(cx, &deckState{ix: ix, chunks: chunks, roots: []string{root}}, "GMP")
 	}, nsgotest.Size(1240, 800))
+	// 正文组默认折叠，先点标题栏展开再检查两个滚动视口。
+	app.Press("text:正文匹配")
 
 	var rootView *nsgotest.View
 	for _, v := range app.QueryMounted(`text:/[\s\S]/`) {
@@ -315,6 +317,7 @@ func TestVisualBase(t *testing.T) {
 	empty := nsgotest.Start(t, func(cx *core.Scope) core.Node {
 		return testRootView(cx, &deckState{ix: ix, chunks: chunks}, "")
 	}, nsgotest.Size(1240, 800))
+	empty.Press("text:正文匹配")
 	if !strings.Contains(empty.Dump(), "在上方输入关键词开始检索") {
 		t.Fatal("idle empty state not rendered")
 	}
@@ -327,5 +330,33 @@ func TestVisualBase(t *testing.T) {
 		if !strings.Contains(dump, want) {
 			t.Fatalf("result card missing %q:/n%s", want, dump)
 		}
+	}
+}
+
+// TestBodyPaneCollapsedByDefault 正文命中只出现在小节正文里，用来验证主分组
+// 默认折叠、点标题栏后展开，且标题组始终排在它后面。
+func TestBodyPaneCollapsedByDefault(t *testing.T) {
+	chunks := []imdex.Chunk{{
+		Path: "notes/quantum.md", Format: "md", Hash: "q1",
+		Section: "杂项", Body: "量子通信 密钥分发", Line: 7,
+	}}
+	ix := imdex.NewIndex(chunks)
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		return testRootView(cx, &deckState{ix: ix, chunks: chunks}, "量子通信")
+	}, nsgotest.Size(1240, 800))
+
+	before := app.Dump()
+	if !strings.Contains(before, "正文匹配 · 1 条（优先看）") || !strings.Contains(before, "标题匹配 · 0 条（次要）") {
+		t.Fatalf("pane headers missing:\n%s", before)
+	}
+	// 右栏详情本来就会显示一次路径；中栏卡片没展开时不应该再出现第二次。
+	if n := strings.Count(before, "notes/quantum.md:7"); n != 1 {
+		t.Fatalf("body result should be collapsed by default (path count %d):\n%s", n, before)
+	}
+
+	app.Press("text:正文匹配")
+	after := app.Dump()
+	if n := strings.Count(after, "notes/quantum.md:7"); n < 2 {
+		t.Fatalf("body result did not expand (path count %d):\n%s", n, after)
 	}
 }

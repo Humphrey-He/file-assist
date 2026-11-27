@@ -324,6 +324,8 @@ func rootView(cx *core.Scope, store *workplaces.Store, state *core.Signal[*deckS
 	tag := core.NewSignal(cx, "")
 	format := core.NewSignal(cx, "")
 	fold := core.NewSignal(cx, true)
+	// 正文匹配组置顶但默认折叠，点标题栏才展开。
+	bodyOpen := core.NewSignal(cx, false)
 	outline := core.NewSignal(cx, "")
 	hits := core.NewSignal(cx, &hitBatch{})
 	sel := core.NewSignal(cx, 0)
@@ -365,10 +367,11 @@ func rootView(cx *core.Scope, store *workplaces.Store, state *core.Signal[*deckS
 			res = res[:maxResults]
 		}
 		hits.Set(&hitBatch{items: res})
-		// 默认选中第一条标题命中，让「优先看」的那一栏先落到右栏。
+		// 正文组是主分组：展开时优先选中正文命中，折叠时选中可见的标题命中。
 		first := 0
+		wantTitle := !bodyOpen.Get()
 		for i, h := range res {
-			if h.TitleMatch {
+			if h.TitleMatch == wantTitle {
 				first = i
 				break
 			}
@@ -393,8 +396,8 @@ func rootView(cx *core.Scope, store *workplaces.Store, state *core.Signal[*deckS
 		return out
 	}
 
-	// moveSel 按显示顺序（先标题命中，再正文命中）移动选中项，并把对应
-	// 列表滚到那一行。KeyAlways 让上下键在搜索框里有焦点时也能选结果。
+	// moveSel 按显示顺序移动选中项：正文组展开时正文在前、标题在后；
+	// 折叠时只在可见的标题组里走。KeyAlways 让上下键在搜索框里有焦点时也能选结果。
 	moveSel := func(delta int) {
 		if centerMode.Get() != "search" {
 			return
@@ -403,7 +406,10 @@ func rootView(cx *core.Scope, store *workplaces.Store, state *core.Signal[*deckS
 		if len(hs) == 0 {
 			return
 		}
-		order := append(hitIndices(true), hitIndices(false)...)
+		order := hitIndices(true)
+		if bodyOpen.Get() {
+			order = append(hitIndices(false), order...)
+		}
 		if len(order) == 0 {
 			return
 		}
@@ -532,7 +538,7 @@ func rootView(cx *core.Scope, store *workplaces.Store, state *core.Signal[*deckS
 							if centerMode.Get() == "jd" {
 								return jdPanel(cx, jdText, jdItems, onJD, onJDPick)
 							}
-							return centerPanel(cx, query, format, fold, hits, sel, outline,
+							return centerPanel(cx, query, format, fold, bodyOpen, hits, sel, outline,
 								reviewHint, func(f string) {
 									format.Set(f)
 									run(query.Get(), tag.Get(), f)
@@ -1056,7 +1062,7 @@ func truncate(s string, n int) string {
 
 // centerPanel 是中栏：格式筛选、复习提示、标题命中 / 正文命中上下两栏。
 // 搜索框已在顶栏，这里只负责结果。两栏共用 sel，点任意一条都会送进右栏。
-func centerPanel(cx *core.Scope, query, format *core.Signal[string], fold *core.Signal[bool], hits *core.Signal[*hitBatch], sel *core.Signal[int], outline *core.Signal[string], reviewHint string, onFormat func(string), onFold func(), onReview func(), titleRef, bodyRef *core.Ref) core.Node {
+func centerPanel(cx *core.Scope, query, format *core.Signal[string], fold, bodyOpen *core.Signal[bool], hits *core.Signal[*hitBatch], sel *core.Signal[int], outline *core.Signal[string], reviewHint string, onFormat func(string), onFold func(), onReview func(), titleRef, bodyRef *core.Ref) core.Node {
 	t := tokens(cx)
 	// indices 返回某一组在 hits.items 里的原始下标，保证两栏共用同一个 sel。
 	indices := func(title bool) []int {
@@ -1181,6 +1187,61 @@ func centerPanel(cx *core.Scope, query, format *core.Signal[string], fold *core.
 	}
 	emptyKind, emptyMsg := bodyEmpty()
 
+	// 正文组是主分组，但默认只显示这一行标题；点它才把列表放出来。
+	bodyChevron := core.NewAnimatedValue(cx, 0)
+	bodyHeader := core.View{
+		OnPress: func(core.PressEvent) {
+			next := !bodyOpen.Get()
+			if motionAllowed(cx) {
+				cx.AnimateLayout(core.LayoutEaseInEaseOutPreset)
+			}
+			bodyOpen.Set(next)
+			if next {
+				animateTiming(cx, bodyChevron, 90, uiTiming)
+			} else {
+				animateTiming(cx, bodyChevron, 0, uiTiming)
+			}
+		},
+		StyleFunc: func() core.Style {
+			c := colors(cx)
+			bg := ui.Alpha(c.accent, 0.045)
+			if bodyOpen.Get() {
+				bg = c.picked
+			}
+			return interactive(core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: t.sp1,
+				Padding: core.Symmetric(t.sp1, t.sp2), CornerRadius: t.rSm, Background: bg}, t, bodyOpen.Get())
+		},
+		Children: []core.Node{
+			core.Text{
+				ContentFunc: func() string {
+					return fmt.Sprintf("正文匹配 · %d 条（优先看）", len(indices(false)))
+				},
+				StyleFunc: func() core.Style {
+					c := colors(cx)
+					fg := c.muted
+					if bodyOpen.Get() {
+						fg = c.accent
+					}
+					return core.Style{FontSize: t.fsMeta, Color: fg}
+				},
+			},
+			core.View{
+				PointerEvents: core.PointerEventsNone,
+				Style:         core.Style{Width: core.Pt(12), Height: core.Pt(12)},
+				StyleFunc: func() core.Style {
+					return core.Style{AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter,
+						Animated: &core.AnimatedStyle{Rotate: bodyChevron}}
+				},
+				Children: []core.Node{core.Text{
+					Content: "›",
+					StyleFunc: func() core.Style {
+						return core.Style{FontSize: t.fsHero, Color: colors(cx).muted}
+					},
+				}},
+			},
+		},
+	}
+
 	return core.View{
 		StyleFunc: func() core.Style {
 			return core.Style{
@@ -1215,24 +1276,19 @@ func centerPanel(cx *core.Scope, query, format *core.Signal[string], fold *core.
 					},
 				}},
 			},
+			bodyHeader,
+			core.Show{When: bodyOpen.Get, Then: func(cx *core.Scope) core.Node {
+				return resultList(false, 2, bodyRef, emptyKind, emptyMsg)
+			}},
 			core.Text{
 				ContentFunc: func() string {
-					return fmt.Sprintf("标题匹配 · %d 条（优先看）", len(indices(true)))
-				},
-				StyleFunc: func() core.Style {
-					return core.Style{FontSize: t.fsMeta, Color: colors(cx).accent, Padding: core.Symmetric(t.sp1, t.sp2)}
-				},
-			},
-			resultList(true, 3, titleRef, "none", "没有标题匹配，看下面正文命中"),
-			core.Text{
-				ContentFunc: func() string {
-					return fmt.Sprintf("正文匹配 · %d 条（次要）", len(indices(false)))
+					return fmt.Sprintf("标题匹配 · %d 条（次要）", len(indices(true)))
 				},
 				StyleFunc: func() core.Style {
 					return core.Style{FontSize: t.fsMeta, Color: colors(cx).muted, Padding: core.Symmetric(t.sp1, t.sp2)}
 				},
 			},
-			resultList(false, 2, bodyRef, emptyKind, emptyMsg),
+			resultList(true, 3, titleRef, "none", "没有标题匹配，看上面正文命中"),
 		},
 	}
 }
