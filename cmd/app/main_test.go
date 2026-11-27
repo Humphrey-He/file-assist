@@ -15,6 +15,17 @@ import (
 
 func TestMain(m *testing.M) { nsgotest.Main(m) }
 
+// testStore 是测试用的工作区集合；testRootView 补齐 rootView 新增的参数。
+func testStore() *workplaces.Store {
+	return &workplaces.Store{Version: 1, Active: "面试库", List: []workplaces.Workplace{
+		{Name: "面试库", Roots: []string{"D:/面试用"}},
+	}}
+}
+
+func testRootView(cx *core.Scope, s *deckState, initial string) core.Node {
+	return rootView(cx, testStore(), core.NewSignal(cx, s), core.NewSignal(cx, ""), func([]string) {}, s, initial)
+}
+
 // TestViewerSmoke 启动带查询词的三栏界面，确认 markdown 渲染和命中高亮真的出现。
 func TestViewerSmoke(t *testing.T) {
 	root := "D:/面试用"
@@ -25,17 +36,19 @@ func TestViewerSmoke(t *testing.T) {
 	ix := imdex.NewIndexWith(chunks, grams)
 
 	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
-		return rootView(cx, &deckState{ix: ix, chunks: chunks, roots: []string{root}}, "分布式事务")
+		return testRootView(cx, &deckState{ix: ix, chunks: chunks, roots: []string{root}}, "分布式事务")
 	}, nsgotest.Size(1240, 800))
 
 	views := app.Query("text:/[\\s\\S]/")
 	if len(views) == 0 {
 		t.Fatal("no text rendered")
 	}
+	// 命中高亮来自主题 Palette 的 Warning 色（0.42 alpha），不再写死；
+	// 这里检查存在带非透明背景的 span 即可，避免和具体色值耦合。
 	found := 0
 	for _, v := range views {
 		for _, sp := range v.Spans {
-			if sp.Background.Color == 0xfff1a8ff || sp.Background.Color == 0xffc266ff {
+			if sp.Background.Color&0xff != 0 && sp.Background.Color&0xff != 0xff {
 				found++
 			}
 		}
@@ -67,7 +80,7 @@ func TestFullViewJump(t *testing.T) {
 	ix := imdex.NewIndexWith(chunks, grams)
 
 	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
-		return rootView(cx, &deckState{ix: ix, chunks: chunks, roots: []string{root}}, "GMP")
+		return testRootView(cx, &deckState{ix: ix, chunks: chunks, roots: []string{root}}, "GMP")
 	}, nsgotest.Size(1240, 800))
 
 	app.Press("text:全文")
@@ -111,7 +124,7 @@ func TestHTMLView(t *testing.T) {
 	}
 
 	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
-		root := rootView(cx, &deckState{ix: ix, chunks: chunks, roots: []string{root}}, "分布式事务")
+		root := testRootView(cx, &deckState{ix: ix, chunks: chunks, roots: []string{root}}, "分布式事务")
 		return root
 	}, nsgotest.Size(1240, 800))
 
@@ -134,7 +147,7 @@ func TestSplitResultPanes(t *testing.T) {
 	ix := imdex.NewIndexWith(chunks, grams)
 
 	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
-		return rootView(cx, &deckState{ix: ix, chunks: chunks, roots: []string{root}}, "GMP")
+		return testRootView(cx, &deckState{ix: ix, chunks: chunks, roots: []string{root}}, "GMP")
 	}, nsgotest.Size(1240, 800))
 
 	dump := app.Dump()
@@ -156,7 +169,7 @@ func TestJDModeSwitch(t *testing.T) {
 	ix := imdex.NewIndexWith(chunks, grams)
 
 	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
-		return rootView(cx, &deckState{ix: ix, chunks: chunks, roots: []string{root}}, "GMP")
+		return testRootView(cx, &deckState{ix: ix, chunks: chunks, roots: []string{root}}, "GMP")
 	}, nsgotest.Size(1240, 800))
 
 	app.Press("text:JD 匹配")
@@ -176,7 +189,7 @@ func TestJDPanelRender(t *testing.T) {
 		items := core.NewSignal(cx, &jdBatch{})
 		onJD := func(s string) { items.Set(&jdBatch{items: imdex.AnalyzeJD(ix, s).Items}) }
 		onJD(text.Get())
-		return jdPanel(text, items, onJD, func(int) {})
+		return jdPanel(cx, text, items, onJD, func(int) {})
 	}, nsgotest.Size(1240, 800))
 
 	views := app.Query(`text:/[\s\S]/`)
@@ -210,7 +223,7 @@ func TestResultPanesScroll(t *testing.T) {
 	ix := imdex.NewIndexWith(chunks, grams)
 
 	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
-		return rootView(cx, &deckState{ix: ix, chunks: chunks, roots: []string{root}}, "GMP")
+		return testRootView(cx, &deckState{ix: ix, chunks: chunks, roots: []string{root}}, "GMP")
 	}, nsgotest.Size(1240, 800))
 
 	var rootView *nsgotest.View
@@ -272,10 +285,15 @@ func TestWorkplaceBar(t *testing.T) {
 		return rootHost(cx, store, state, "")
 	}, nsgotest.Size(1240, 800))
 
+	// 工作区配置收进了折叠面板，先点开再检查。
+	if !strings.Contains(app.Dump(), "工作区管理") {
+		t.Fatalf("workplace toggle missing:/n%s", app.Dump())
+	}
+	app.Press("text:工作区管理 ▾")
 	dump := app.Dump()
-	for _, want := range []string{"工作区", "新建", "添加", "面试库"} {
+	for _, want := range []string{"新建", "添加", "面试库"} {
 		if !strings.Contains(dump, want) {
-			t.Fatalf("workplace bar missing %q:/n%s", want, dump)
+			t.Fatalf("workplace panel missing %q:\n%s", want, dump)
 		}
 	}
 
