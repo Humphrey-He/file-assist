@@ -16,6 +16,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"interviewdeck/internal/imdex"
@@ -41,16 +42,23 @@ type rpcResponse struct {
 }
 
 type server struct {
-	ix     *imdex.Index
-	jdix   *imdex.Index // 不含 JD/投递材料的证据索引，首次 jd_match 才建
-	jdOnce sync.Once
-	chunks []imdex.Chunk
-	st     imdex.Stats
+	ix       atomic.Pointer[imdex.Index] // 文件监听更新时整体替换，读写无锁
+	jdMu     sync.Mutex
+	jdix     *imdex.Index    // 不含 JD/投递材料的证据索引，首次 jd_match 才建
+	jdSource *imdex.Index    // jdix 是基于哪份索引建的
+	st       imdex.Stats
 }
 
 // jdIndex 按需建 JD 证据索引：重建倒排要 1.5 秒，不该拖慢每次握手启动。
+// 索引被文件监听更新后 source 指针会变，下一次调用才重建。
 func (s *server) jdIndex() *imdex.Index {
-	s.jdOnce.Do(func() { s.jdix = imdex.JDIndex(s.ix) })
+	s.jdMu.Lock()
+	defer s.jdMu.Unlock()
+	cur := s.ix.Load()
+	if s.jdix == nil || s.jdSource != cur {
+		s.jdix = imdex.JDIndex(cur)
+		s.jdSource = cur
+	}
 	return s.jdix
 }
 
@@ -64,9 +72,24 @@ func main() {
 		os.Exit(1)
 	}
 	ix := imdex.NewIndexWith(chunks, grams)
-	s := &server{ix: ix, chunks: chunks, st: st}
+	if db, err := imdex.LoadReviews(); err == nil {
+		ix.ApplyReview(db)
+	}
+	s := &server{st: st}
+	s.ix.Store(ix)
 	fmt.Fprintf(os.Stderr, "interview-deck MCP ready: %d 篇 / %d 块（缓存=%v）\n",
 		st.Indexed, st.Chunks, st.Cached)
+
+	// 文档改动后自动替换索引；JD 索引按 source 指针判断是否过期。
+	w, err := imdex.NewWatcherWith([]string{*root}, chunks, ix.Grams(), st, func(next *imdex.Index) {
+		s.ix.Store(next)
+		fmt.Fprintln(os.Stderr, "interview-deck MCP: 检测到文档变化，索引已更新")
+	})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "文件监听启动失败:", err)
+	} else {
+		defer w.Close()
+	}
 	s.serve(os.Stdin, os.Stdout)
 }
 
@@ -223,7 +246,7 @@ func (s *server) callTool(name string, args map[string]any) (string, bool) {
 		}
 		limit := argInt(args, "limit", 5)
 		fold := argInt(args, "fold", 2)
-		hits := s.ix.SearchFormat(q, 0, argString(args, "format"))
+		hits := s.ix.Load().SearchFormat(q, 0, argString(args, "format"))
 		if tag := argString(args, "tag"); tag != "" {
 			kept := hits[:0]
 			for _, h := range hits {
@@ -253,7 +276,7 @@ func (s *server) callTool(name string, args map[string]any) (string, bool) {
 	case "read_section":
 		var picked []imdex.Chunk
 		if hash := argString(args, "hash"); hash != "" {
-			for _, c := range s.chunks {
+			for _, c := range s.ix.Load().Chunks() {
 				if c.Hash == hash {
 					picked = append(picked, c)
 					break
@@ -261,13 +284,13 @@ func (s *server) callTool(name string, args map[string]any) (string, bool) {
 			}
 		} else if path := argString(args, "path"); path != "" {
 			sec := argString(args, "section")
-			for _, c := range s.chunks {
+			for _, c := range s.ix.Load().Chunks() {
 				if strings.Contains(c.Path, path) && (sec == "" || strings.Contains(c.Section, sec)) {
 					picked = append(picked, c)
 				}
 			}
 		} else if q := argString(args, "query"); q != "" {
-			for _, h := range s.ix.Search(q, 1) {
+			for _, h := range s.ix.Load().Search(q, 1) {
 				picked = append(picked, h.Chunk)
 			}
 		} else {
@@ -292,7 +315,7 @@ func (s *server) callTool(name string, args map[string]any) (string, bool) {
 		now := time.Now()
 		limit := argInt(args, "limit", 5)
 		var due []imdex.Chunk
-		for _, c := range s.chunks {
+		for _, c := range s.ix.Load().Chunks() {
 			st := db.States[c.Hash]
 			if st == nil || st.Due > now.Unix() {
 				continue

@@ -171,6 +171,9 @@ func printStats(st imdex.Stats, root string) {
 func runSearch(chunks []imdex.Chunk, grams map[string][]int32, query string, limit int, tag, format string, fold int, verbose bool, st imdex.Stats) {
 	begin := time.Now()
 	ix := imdex.NewIndexWith(chunks, grams)
+	if db, err := imdex.LoadReviews(); err == nil {
+		ix.ApplyReview(db)
+	}
 	hits := ix.SearchFormat(query, 0, format)
 	if tag != "" {
 		kept := hits[:0]

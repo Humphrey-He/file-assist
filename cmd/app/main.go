@@ -80,7 +80,11 @@ func loadDeckState(roots []string) *deckState {
 		fmt.Fprintln(os.Stderr, "建立索引失败:", err)
 		return &deckState{ix: imdex.NewIndex(nil), roots: roots, st: st}
 	}
-	return &deckState{ix: imdex.NewIndexWith(chunks, grams), chunks: chunks, roots: roots, st: st}
+	ix := imdex.NewIndexWith(chunks, grams)
+	if db, err := imdex.LoadReviews(); err == nil {
+		ix.ApplyReview(db)
+	}
+	return &deckState{ix: ix, chunks: chunks, roots: roots, st: st}
 }
 
 func main() {
@@ -123,6 +127,42 @@ func rootHost(cx *core.Scope, store *workplaces.Store, initialState *deckState, 
 	state := core.NewSignal(cx, initialState)
 	status := core.NewSignal(cx, "")
 
+	// 文件监听跟着当前工作区走：切换工作区时关掉旧的，给新的建一个。
+	var (
+		watchMu sync.Mutex
+		watcher *imdex.Watcher
+	)
+	startWatch := func(roots []string, s *deckState) {
+		watchMu.Lock()
+		defer watchMu.Unlock()
+		if watcher != nil {
+			_ = watcher.Close()
+			watcher = nil
+		}
+		if len(roots) == 0 || len(s.chunks) == 0 {
+			return
+		}
+		w, err := imdex.NewWatcherWith(roots, s.chunks, s.ix.Grams(), s.st, func(ix *imdex.Index) {
+			cx.Post(func() {
+				cur := state.Get()
+				next := &deckState{ix: ix, chunks: ix.Chunks(), roots: cur.roots, st: cur.st}
+				next.st.Chunks = ix.Len()
+				next.st.Cached = true
+				state.Set(next)
+				status.Set("文档已变化，索引已自动更新")
+				time.AfterFunc(2*time.Second, func() {
+					cx.Post(func() { status.Set("") })
+				})
+			})
+		})
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "文件监听启动失败:", err)
+			return
+		}
+		watcher = w
+	}
+	go startWatch(initialState.roots, initialState)
+
 	reload := func(roots []string) {
 		status.Set("正在重建索引…")
 		go func() {
@@ -130,6 +170,7 @@ func rootHost(cx *core.Scope, store *workplaces.Store, initialState *deckState, 
 			cx.Post(func() {
 				state.Set(next)
 				status.Set("")
+				go startWatch(roots, next)
 			})
 		}()
 	}

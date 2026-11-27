@@ -2,7 +2,11 @@ module interviewdeck
 
 go 1.27.3
 
-require github.com/nsgo-dev/nsgo v0.0.0
+require (
+	github.com/fsnotify/fsnotify v1.9.0
+	github.com/nsgo-dev/nsgo v0.0.0
+	golang.org/x/net v0.62.0
+)
 
 require (
 	github.com/alecthomas/chroma/v2 v2.27.0 // indirect
@@ -17,7 +21,6 @@ require (
 	github.com/yuin/goldmark v1.8.7 // indirect
 	go.yaml.in/yaml/v3 v3.0.6 // indirect
 	golang.org/x/image v0.48.0 // indirect
-	golang.org/x/net v0.62.0 // indirect
 	golang.org/x/sys v0.50.0 // indirect
 	golang.org/x/term v0.48.0 // indirect
 	golang.org/x/text v0.44.0 // indirect

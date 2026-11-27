@@ -14,7 +14,9 @@ func testServer() *server {
 		{Path: "notes/go.md", Format: "md", Hash: "h2", Section: "GMP 调度器", Body: "Go 的 GMP 模型由 goroutine、processor、machine 组成。", Tags: []string{"notes"}, Line: 7},
 	}
 	ix := imdex.NewIndex(chunks)
-	return &server{ix: ix, chunks: chunks}
+	s := &server{}
+	s.ix.Store(ix)
+	return s
 }
 
 func call(t *testing.T, s *server, line string) map[string]any {
