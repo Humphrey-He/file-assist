@@ -289,7 +289,7 @@ func TestWorkplaceBar(t *testing.T) {
 	if !strings.Contains(app.Dump(), "工作区管理") {
 		t.Fatalf("workplace toggle missing:/n%s", app.Dump())
 	}
-	app.Press("text:工作区管理 ▾")
+	app.Press("text:工作区管理")
 	dump := app.Dump()
 	for _, want := range []string{"新建", "添加", "面试库"} {
 		if !strings.Contains(dump, want) {

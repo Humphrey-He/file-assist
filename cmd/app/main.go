@@ -24,10 +24,18 @@ import (
 )
 
 const (
-	maxResults  = 60
-	sideWidth   = 200
-	centerGrow  = 1.0
-	rowEstimate = 54
+	maxResults = 60
+	sideWidth  = 200
+	centerGrow = 1.0
+	// rowHeight 固定结果卡片高度，滑动指示条才能按 行号 × 行高 定位。
+	rowHeight   = 58
+	rowEstimate = rowHeight
+)
+
+var (
+	uiTiming   = core.TimingConfig{Duration: 180 * time.Millisecond, Easing: core.BezierEasing(core.EaseOut)}
+	chipSpring = core.SpringConfig{Stiffness: 260, Damping: 24}
+	rowSpring  = core.SpringConfig{Stiffness: 320, Damping: 28}
 )
 
 // uiColors 是一组语义色，全部来自 NSGo 的主题 Palette。Palette 是 tracked
@@ -99,6 +107,30 @@ func interactive(s core.Style, t uiTokens, selected bool) core.Style {
 	s.Hover = &core.Style{Background: bg}
 	s.Active = &core.Style{Transform: core.Transform{Scale: 0.97}, Background: t.press}
 	return s
+}
+
+// motionAllowed 读取系统「减少动效」设置。所有动画入口都先过这道闸，
+// 关了动效时直接把值落到终点，界面行为不变。
+func motionAllowed(cx *core.Scope) bool {
+	return !core.Untracked(cx, func() bool { return cx.Env().ReduceMotion() })
+}
+
+// animateTiming 用原生动画图把值推到终点；减少动效时直接落值。
+func animateTiming(cx *core.Scope, v *core.AnimatedValue, to float64, cfg core.TimingConfig) {
+	if !motionAllowed(cx) {
+		v.Set(to)
+		return
+	}
+	cx.StartAnimation(core.Timing(v, to, cfg), nil)
+}
+
+// animateSpring 与 animateTiming 同理，用于位置跟随。
+func animateSpring(cx *core.Scope, v *core.AnimatedValue, to float64, cfg core.SpringConfig) {
+	if !motionAllowed(cx) {
+		v.Set(to)
+		return
+	}
+	cx.StartAnimation(core.Spring(v, to, cfg), nil)
 }
 
 // emptyIcon 是空状态用的线条图形：圆角方框加一条内嵌横线。
@@ -525,6 +557,9 @@ func topBar(cx *core.Scope, store *workplaces.Store, state *core.Signal[*deckSta
 	newRoot := core.NewSignal(cx, "")
 	active := core.NewSignal(cx, store.Active)
 	manage := core.NewSignal(cx, false)
+	chevron := core.NewAnimatedValue(cx, 0)
+	ringOpacity := core.NewAnimatedValue(cx, 0)
+	ringScale := core.NewAnimatedValue(cx, 1)
 
 	actionButton := func(label string, fn func()) core.Node {
 		return core.View{
@@ -610,17 +645,41 @@ func topBar(cx *core.Scope, store *workplaces.Store, state *core.Signal[*deckSta
 						Style:       core.Style{Width: core.Pct(100), FontSize: t.fsMeta},
 					}}},
 					core.View{
-						Style: core.Style{FlexGrow: 1, FlexShrink: 1, FlexBasis: core.Pt(0)},
-						Children: []core.Node{ui.Input{
-							Value: query.Get, OnChange: onQuery, Ref: searchRef, AutoFocus: true,
-							Placeholder: "搜索：分布式事务 / GMP / Redis 持久化 …  \"精确短语\"  -排除  tag:标签  fmt:html",
-							// 只覆盖表面与字号，不碰 BorderColor：ui.Input 自带的
-							// 聚焦 accent 描边由此保留。
-							StyleFunc: func() core.Style {
-								return core.Style{FontSize: t.fsTitle, Height: core.Pt(34),
-									Background: colors(cx).surface, CornerRadius: t.rMd}
+						Style: core.Style{Position: core.Relative, FlexGrow: 1, FlexShrink: 1,
+							FlexBasis: core.Pt(0), Height: core.Pt(34)},
+						Children: []core.Node{
+							// 聚焦光环只画在输入框外面，不参与布局；ui.Input 自身的
+							// accent 描边仍在，光环是额外的一层淡入反馈。
+							core.View{
+								PointerEvents: core.PointerEventsNone,
+								StyleFunc: func() core.Style {
+									c := colors(cx)
+									return core.Style{Position: core.Absolute,
+										Left: core.Pt(-2), Top: core.Pt(-2), Right: core.Pt(-2), Bottom: core.Pt(-2),
+										CornerRadius: t.rMd + 2, BorderWidth: 2,
+										BorderColor: ui.Alpha(c.accent, 0.55),
+										Animated:    &core.AnimatedStyle{Opacity: ringOpacity, Scale: ringScale}}
+								},
 							},
-						}},
+							ui.Input{
+								Value: query.Get, OnChange: onQuery, Ref: searchRef, AutoFocus: true,
+								OnFocus: func() {
+									animateTiming(cx, ringOpacity, 1, uiTiming)
+									animateTiming(cx, ringScale, 1.015, uiTiming)
+								},
+								OnBlur: func() {
+									animateTiming(cx, ringOpacity, 0, uiTiming)
+									animateTiming(cx, ringScale, 1, uiTiming)
+								},
+								Placeholder: "搜索：分布式事务 / GMP / Redis 持久化 …  \"精确短语\"  -排除  tag:标签  fmt:html",
+								// 只覆盖表面与字号，不碰 BorderColor：ui.Input 自带的
+								// 聚焦 accent 描边由此保留。
+								StyleFunc: func() core.Style {
+									return core.Style{Width: core.Pct(100), FontSize: t.fsTitle, Height: core.Pt(34),
+										Background: colors(cx).surface, CornerRadius: t.rMd}
+								},
+							},
+						},
 					},
 					core.Text{
 						ContentFunc: status.Get,
@@ -629,27 +688,52 @@ func topBar(cx *core.Scope, store *workplaces.Store, state *core.Signal[*deckSta
 						},
 					},
 					core.View{
-						OnPress: func(core.PressEvent) { manage.Set(!manage.Get()) },
+						OnPress: func(core.PressEvent) {
+							next := !manage.Get()
+							// AnimateLayout 作用于紧随其后的提交；面板的出现/消失和
+							// 顶栏重排都由平台在同一帧里过渡。
+							if motionAllowed(cx) {
+								cx.AnimateLayout(core.LayoutEaseInEaseOutPreset)
+							}
+							manage.Set(next)
+							if next {
+								animateTiming(cx, chevron, 90, uiTiming)
+							} else {
+								animateTiming(cx, chevron, 0, uiTiming)
+							}
+						},
 						StyleFunc: func() core.Style {
 							c := colors(cx)
 							bg := ui.Alpha(c.text, 0.05)
 							if manage.Get() {
 								bg = c.picked
 							}
-							return interactive(core.Style{Padding: core.Symmetric(t.sp2, t.sp2+5),
+							return interactive(core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: t.sp1,
+								Padding:      core.Symmetric(t.sp2, t.sp2+5),
 								CornerRadius: t.rSm, Background: bg}, t, manage.Get())
 						},
-						Children: []core.Node{core.Text{
-							ContentFunc: func() string {
-								if manage.Get() {
-									return "工作区管理 ▴"
-								}
-								return "工作区管理 ▾"
+						Children: []core.Node{
+							core.Text{
+								Content: "工作区管理",
+								StyleFunc: func() core.Style {
+									return core.Style{FontSize: t.fsCaption, Color: colors(cx).muted}
+								},
 							},
-							StyleFunc: func() core.Style {
-								return core.Style{FontSize: t.fsCaption, Color: colors(cx).muted}
+							core.View{
+								PointerEvents: core.PointerEventsNone,
+								Style:         core.Style{Width: core.Pt(12), Height: core.Pt(12)},
+								StyleFunc: func() core.Style {
+									return core.Style{AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter,
+										Animated: &core.AnimatedStyle{Rotate: chevron}}
+								},
+								Children: []core.Node{core.Text{
+									Content: "›",
+									StyleFunc: func() core.Style {
+										return core.Style{FontSize: t.fsHero, Color: colors(cx).muted}
+									},
+								}},
 							},
-						}},
+						},
 					},
 				},
 			},
@@ -990,6 +1074,60 @@ func centerPanel(cx *core.Scope, query, format *core.Signal[string], fold *core.
 	// 内容撑开，滚不动。这里让 Scroll 本身当 flex child（FlexGrow 分到确定
 	// 高度），列表用 ListViewportParent 跟着这个视口滚动。
 	resultList := func(title bool, grow float32, ref *core.Ref, emptyKind, empty string) core.Node {
+		// 指示条只有一枚：绝对定位在滚动内容里，Y 由 Spring 驱动，
+		// 颜色由 Interpolate 从透明渐变到 accent，选中行变化不重建卡片。
+		y := core.NewAnimatedValue(cx, 0)
+		visible := core.NewAnimatedValue(cx, 0)
+		tone := core.NewAnimatedValue(cx, 0)
+		c0 := colors(cx)
+		barColor := core.Interpolate(tone, core.Interpolation{
+			Input:  []float64{0, 1},
+			Colors: []core.Color{ui.Alpha(c0.accent, 0), c0.accent},
+		})
+		rowOf := func() int {
+			is := indices(title)
+			target := sel.Get()
+			for i, orig := range is {
+				if orig == target {
+					return i
+				}
+			}
+			return -1
+		}
+		last := -1
+		cx.Effect(func() {
+			row := rowOf()
+			if row < 0 {
+				if last >= 0 {
+					animateTiming(cx, visible, 0, uiTiming)
+					animateTiming(cx, tone, 0, uiTiming)
+				}
+				last = -1
+				return
+			}
+			to := float64(row) * (float64(rowHeight) + float64(t.sp1))
+			if last < 0 || !motionAllowed(cx) {
+				y.Set(to)
+				visible.Set(1)
+				tone.Set(1)
+			} else if row != last {
+				animateSpring(cx, y, to, rowSpring)
+				animateTiming(cx, visible, 1, uiTiming)
+				animateTiming(cx, tone, 1, uiTiming)
+			} else {
+				y.Set(to)
+			}
+			last = row
+		})
+		bar := core.View{
+			PointerEvents: core.PointerEventsNone,
+			StyleFunc: func() core.Style {
+				return core.Style{Position: core.Absolute, Left: core.Pt(0), Top: core.Pt(4),
+					Width: core.Pt(3), Height: core.Pt(rowHeight - 8), CornerRadius: 2,
+					Animated: &core.AnimatedStyle{TranslateY: y, Opacity: visible, Background: barColor}}
+			},
+		}
+
 		return core.Scroll{
 			Style: core.Style{
 				FlexGrow: grow, FlexShrink: 1, FlexBasis: core.Pt(0), Width: core.Pct(100),
@@ -1003,28 +1141,31 @@ func centerPanel(cx *core.Scope, query, format *core.Signal[string], fold *core.
 				}
 				return core.Style{Background: bg}
 			},
-			Children: []core.Node{core.List{
-				Viewport:      core.ListViewportParent,
-				Ref:           ref,
-				Count:         func() int { return len(indices(title)) },
-				EstimatedSize: rowEstimate,
-				Gap:           t.sp1,
-				Key: func(i int) any {
-					is := indices(title)
-					if i < 0 || i >= len(is) {
-						return i
-					}
-					return rowKey(hits.Get().items, is[i])
-				},
-				Empty: emptyState(cx, emptyKind, empty),
-				Row: func(cx *core.Scope, row core.ListRow) core.Node {
-					is := indices(title)
-					i := row.Index()
-					if i < 0 || i >= len(is) {
-						return core.Text{Content: ""}
-					}
-					return hitRow(cx, hits, sel, outline, is[i])
-				},
+			Children: []core.Node{core.View{
+				Style: core.Style{Position: core.Relative, Width: core.Pct(100)},
+				Children: []core.Node{bar, core.List{
+					Viewport:      core.ListViewportParent,
+					Ref:           ref,
+					Count:         func() int { return len(indices(title)) },
+					EstimatedSize: rowEstimate,
+					Gap:           t.sp1,
+					Key: func(i int) any {
+						is := indices(title)
+						if i < 0 || i >= len(is) {
+							return i
+						}
+						return rowKey(hits.Get().items, is[i])
+					},
+					Empty: emptyState(cx, emptyKind, empty),
+					Row: func(cx *core.Scope, row core.ListRow) core.Node {
+						is := indices(title)
+						i := row.Index()
+						if i < 0 || i >= len(is) {
+							return core.Text{Content: ""}
+						}
+						return hitRow(cx, hits, sel, outline, is[i])
+					},
+				}},
 			}},
 		}
 	}
@@ -1096,32 +1237,73 @@ func centerPanel(cx *core.Scope, query, format *core.Signal[string], fold *core.
 	}
 }
 
-// formatSwitch 是中栏的格式筛选：全部 / md / html / docx / doc，外加折叠开关。
-func formatSwitch(cx *core.Scope, format *core.Signal[string], fold *core.Signal[bool], onPick func(string), onFold func()) core.Node {
+type chipOption struct{ key, label string }
+
+// slideChips 是一组等宽 chip，选中底色是一枚滑动胶囊：位置和宽度都由
+// 布局测量得出，位移交给原生动画图的 TranslateX。减少动效时直接落值。
+func slideChips(cx *core.Scope, opts []chipOption, selected func() int, onPick func(int), prefix string, fill bool) core.Node {
 	t := tokens(cx)
-	items := []core.Node{}
-	for _, f := range []struct{ key, label string }{
-		{"", "全部"}, {"md", "md"}, {"html", "html"}, {"docx", "docx"}, {"doc", "doc"},
-	} {
-		key, label := f.key, f.label
-		items = append(items, core.View{
-			OnPress: func(core.PressEvent) { onPick(key) },
-			StyleFunc: func() core.Style {
-				c := colors(cx)
-				on := format.Get() == key
-				bg := c.side
-				if on {
-					bg = c.picked
-				}
-				return interactive(core.Style{Padding: core.Symmetric(t.sp2, t.sp2+5),
-					CornerRadius: t.rSm, Background: bg}, t, on)
-			},
+	n := len(opts)
+	gap := float64(t.sp2)
+	x := core.NewAnimatedValue(cx, 0)
+	width := core.NewSignal(cx, core.Points(0))
+	last := -1
+
+	cx.Effect(func() {
+		w := float64(width.Get())
+		if w <= 0 {
+			return
+		}
+		idx := selected()
+		cell := (w - gap*float64(n-1)) / float64(n)
+		to := 0.0
+		if idx > 0 {
+			to = float64(idx) * (cell + gap)
+		}
+		if idx != last {
+			if last < 0 {
+				x.Set(to)
+			} else {
+				animateSpring(cx, x, to, chipSpring)
+			}
+			last = idx
+			return
+		}
+		x.Set(to)
+	})
+
+	cellWidth := func() float64 {
+		w := float64(width.Get())
+		if w <= 0 {
+			return 0
+		}
+		return (w - gap*float64(n-1)) / float64(n)
+	}
+	pill := core.View{
+		PointerEvents: core.PointerEventsNone,
+		StyleFunc: func() core.Style {
+			return core.Style{Position: core.Absolute, Left: core.Pt(0), Top: core.Pt(0),
+				Width: core.Pt(core.Points(cellWidth())), Height: core.Pct(100),
+				CornerRadius: t.rMd, Background: colors(cx).picked,
+				Animated: &core.AnimatedStyle{TranslateX: x}}
+		},
+	}
+	children := []core.Node{pill}
+	for i, o := range opts {
+		idx, opt := i, o
+		children = append(children, core.View{
+			TestID:  prefix + opt.key,
+			OnPress: func(core.PressEvent) { onPick(idx) },
+			Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter,
+				JustifyContent: core.JustifyCenter, Padding: core.Symmetric(t.sp2, t.sp2+5),
+				CornerRadius: t.rMd},
+			StyleFunc: func() core.Style { return interactive(core.Style{}, t, false) },
 			Children: []core.Node{core.Text{
-				Content: label,
+				Content: opt.label,
 				StyleFunc: func() core.Style {
 					c := colors(cx)
 					fg := c.muted
-					if format.Get() == key {
+					if selected() == idx {
 						fg = c.accent
 					}
 					return core.Style{FontSize: t.fsCaption, Color: fg}
@@ -1129,7 +1311,34 @@ func formatSwitch(cx *core.Scope, format *core.Signal[string], fold *core.Signal
 			}},
 		})
 	}
-	items = append(items, core.View{
+	style := core.Style{Position: core.Relative, Display: core.DisplayGrid,
+		GridTemplateColumns: core.GridTracks(fmt.Sprintf("repeat(%d, minmax(0, 1fr))", n)),
+		Gap:                 t.sp2}
+	if fill {
+		style.Width = core.Pct(100)
+	}
+	return core.View{
+		OnLayout: func(b core.Bounds) { width.Set(b.Size.Width) },
+		Style:    style,
+		Children: children,
+	}
+}
+
+// formatSwitch 是中栏的格式筛选：全部 / md / html / docx / doc，外加折叠开关。
+func formatSwitch(cx *core.Scope, format *core.Signal[string], fold *core.Signal[bool], onPick func(string), onFold func()) core.Node {
+	t := tokens(cx)
+	opts := []chipOption{{"", "全部"}, {"md", "md"}, {"html", "html"}, {"docx", "docx"}, {"doc", "doc"}}
+	chips := slideChips(cx, opts, func() int {
+		v := format.Get()
+		for i, o := range opts {
+			if o.key == v {
+				return i
+			}
+		}
+		return 0
+	}, func(i int) { onPick(opts[i].key) }, "fmt-", true)
+
+	foldChip := core.View{
 		OnPress: func(core.PressEvent) { onFold() },
 		StyleFunc: func() core.Style {
 			c := colors(cx)
@@ -1151,8 +1360,9 @@ func formatSwitch(cx *core.Scope, format *core.Signal[string], fold *core.Signal
 				return core.Style{FontSize: t.fsCaption, Color: colors(cx).muted}
 			},
 		}},
-	})
-	return core.View{Style: core.Style{Direction: core.Row, Gap: t.sp2}, Children: items}
+	}
+	return core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: t.sp2},
+		Children: []core.Node{chips, foldChip}}
 }
 
 func rowKey(hs []imdex.Hit, i int) any {
@@ -1162,8 +1372,8 @@ func rowKey(hs []imdex.Hit, i int) any {
 	return hs[i].Chunk.Hash
 }
 
-// hitRow 是结果卡片：格式徽标 + 加重标题 + 弱化摘要 + 等宽路径，
-// 选中态用左侧 3pt 指示条而不是整块换底色。
+// hitRow 是结果卡片：格式徽标 + 加重标题 + 弱化摘要 + 等宽路径。
+// 行高固定，左侧选中指示条由所属列表统一绘制并用动画滑到选中行。
 func hitRow(cx *core.Scope, hits *core.Signal[*hitBatch], sel *core.Signal[int], outline *core.Signal[string], i int) core.Node {
 	t := tokens(cx)
 	pick := func() {
@@ -1214,17 +1424,11 @@ func hitRow(cx *core.Scope, hits *core.Signal[*hitBatch], sel *core.Signal[int],
 			c := colors(cx)
 			return interactive(core.Style{
 				Direction: core.Row, AlignItems: core.AlignStretch, Gap: t.sp2,
-				Padding: core.Symmetric(t.sp2, t.sp3), CornerRadius: t.rMd, Background: c.surface,
+				Height: core.Pt(rowHeight), Padding: core.Symmetric(t.sp2, t.sp3),
+				CornerRadius: t.rMd, Background: c.surface,
 			}, t, sel.Get() == i)
 		},
 		Children: []core.Node{
-			core.View{StyleFunc: func() core.Style {
-				bg := ui.Alpha(colors(cx).accent, 0)
-				if sel.Get() == i {
-					bg = colors(cx).accent
-				}
-				return core.Style{Width: core.Pt(3), CornerRadius: 2, Background: bg}
-			}},
 			core.View{
 				Style: core.Style{Direction: core.Column, FlexGrow: 1, FlexShrink: 1, FlexBasis: core.Pt(0), Gap: t.sp1},
 				Children: []core.Node{
@@ -1476,39 +1680,16 @@ func isHTMLPath(p string) bool {
 
 // modeSwitch 是右栏视图切换：小节 / 全文 / HTML。
 func modeSwitch(cx *core.Scope, mode *core.Signal[string]) core.Node {
-	t := tokens(cx)
-	items := []core.Node{}
-	for _, m := range []struct{ key, label string }{
-		{"section", "小节"}, {"full", "全文"}, {"html", "HTML"},
-	} {
-		name, label := m.key, m.label
-		items = append(items, core.View{
-			TestID:  "mode-" + name,
-			OnPress: func(core.PressEvent) { mode.Set(name) },
-			StyleFunc: func() core.Style {
-				c := colors(cx)
-				on := mode.Get() == name
-				bg := c.surface
-				if on {
-					bg = c.picked
-				}
-				return interactive(core.Style{Padding: core.Symmetric(t.sp2, t.sp3),
-					CornerRadius: t.rSm, Background: bg}, t, on)
-			},
-			Children: []core.Node{core.Text{
-				Content: label,
-				StyleFunc: func() core.Style {
-					c := colors(cx)
-					fg := c.muted
-					if mode.Get() == name {
-						fg = c.accent
-					}
-					return core.Style{FontSize: t.fsCaption, Color: fg}
-				},
-			}},
-		})
-	}
-	return core.View{Style: core.Style{Direction: core.Row, Gap: t.sp2}, Children: items}
+	opts := []chipOption{{"section", "小节"}, {"full", "全文"}, {"html", "HTML"}}
+	return slideChips(cx, opts, func() int {
+		v := mode.Get()
+		for i, o := range opts {
+			if o.key == v {
+				return i
+			}
+		}
+		return 0
+	}, func(i int) { mode.Set(opts[i].key) }, "mode-", false)
 }
 
 // topTags 统计一级目录出现次数，取前 n 个。
