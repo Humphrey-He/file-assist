@@ -92,6 +92,19 @@ func TestToolCallJDMatch(t *testing.T) {
 	}
 }
 
+func TestStatsReadsLatestWatcherSnapshot(t *testing.T) {
+	s := testServer()
+	updated := imdex.Stats{Indexed: 9, Chunks: 41, Chars: 1234, Cached: true}
+	s.st.Store(&updated)
+	res := call(t, s, `{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"stats","arguments":{}}}`)
+	text := firstText(t, res)
+	for _, want := range []string{"9 篇", "41 块", "1234 字", "缓存=true"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("stats result missing %q:\n%s", want, text)
+		}
+	}
+}
+
 func TestNotificationAndParseError(t *testing.T) {
 	s := testServer()
 	if resp := s.handleLine([]byte(`{"jsonrpc":"2.0","method":"notifications/initialized"}`)); resp != nil {

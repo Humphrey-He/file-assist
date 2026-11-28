@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -26,18 +27,20 @@ type Watcher struct {
 	opts Options
 	key  string
 
-	mu     sync.RWMutex
-	chunks []Chunk
-	grams  map[string][]int32
-	dead   map[int32]bool
-	stamp  map[int]map[string]FileEntry
-	st     Stats
-	ix     *Index
+	mu        sync.RWMutex
+	chunks    []Chunk
+	grams     map[string][]int32
+	dead      map[int32]bool
+	stamp     map[int]map[string]FileEntry
+	documents map[string]DocumentInfo
+	st        Stats
+	ix        *Index
 
-	fsw       *fsnotify.Watcher
-	onChange  func(*Index)
-	done      chan struct{}
-	closeOnce sync.Once
+	fsw           *fsnotify.Watcher
+	onChange      func(*Index)
+	onChangeStats func(*Index, Stats)
+	done          chan struct{}
+	closeOnce     sync.Once
 }
 
 // NewWatcher 自己加载索引并开始监听。
@@ -51,6 +54,16 @@ func NewWatcher(roots []string, onChange func(*Index)) (*Watcher, error) {
 
 // NewWatcherWith 复用已经加载好的索引，避免启动时读两遍缓存。
 func NewWatcherWith(roots []string, chunks []Chunk, grams map[string][]int32, st Stats, onChange func(*Index)) (*Watcher, error) {
+	return newWatcherWith(roots, chunks, grams, st, onChange, nil)
+}
+
+// NewWatcherWithStats is NewWatcherWith with the updated scan statistics included
+// in every change callback.
+func NewWatcherWithStats(roots []string, chunks []Chunk, grams map[string][]int32, st Stats, onChange func(*Index, Stats)) (*Watcher, error) {
+	return newWatcherWith(roots, chunks, grams, st, nil, onChange)
+}
+
+func newWatcherWith(roots []string, chunks []Chunk, grams map[string][]int32, st Stats, onChange func(*Index), onChangeStats func(*Index, Stats)) (*Watcher, error) {
 	if len(roots) == 0 {
 		return nil, os.ErrInvalid
 	}
@@ -59,18 +72,28 @@ func NewWatcherWith(roots []string, chunks []Chunk, grams map[string][]int32, st
 		return nil, err
 	}
 	w := &Watcher{
-		opts:     Options{Roots: roots, SkipDirs: DefaultSkipDirs},
-		key:      cacheKey(roots),
-		chunks:   chunks,
-		grams:    grams,
-		dead:     make(map[int32]bool),
-		stamp:    map[int]map[string]FileEntry{},
-		st:       st,
-		fsw:      fsw,
-		onChange: onChange,
-		done:     make(chan struct{}),
+		opts:          Options{Roots: roots, SkipDirs: DefaultSkipDirs},
+		key:           cacheKey(roots),
+		chunks:        chunks,
+		grams:         grams,
+		dead:          make(map[int32]bool),
+		stamp:         map[int]map[string]FileEntry{},
+		documents:     map[string]DocumentInfo{},
+		st:            st,
+		fsw:           fsw,
+		onChange:      onChange,
+		onChangeStats: onChangeStats,
+		done:          make(chan struct{}),
 	}
 	w.stamp = w.collectPerRoot()
+	if c, err := LoadCache(w.key); err == nil && c.Documents != nil {
+		w.documents = c.Documents
+	} else {
+		_, _, documents, loadErr := LoadDetailed(w.opts)
+		if loadErr == nil {
+			w.documents = documents
+		}
+	}
 	w.rebuildIndex()
 	w.addDirs()
 	go w.loop()
@@ -92,7 +115,7 @@ func (w *Watcher) Close() error {
 
 func (w *Watcher) loop() {
 	var (
-		timer *time.Timer
+		timer  *time.Timer
 		timerC <-chan time.Time
 	)
 	defer func() {
@@ -198,24 +221,60 @@ func (w *Watcher) refresh() {
 		w.fullRebuild()
 		return
 	}
+	sort.Slice(changed, func(i, j int) bool {
+		if changed[i].root != changed[j].root {
+			return changed[i].root < changed[j].root
+		}
+		return changed[i].rel < changed[j].rel
+	})
+
+	// If an indexed canonical file has duplicate copies, a full rebuild is needed
+	// when it changes: one of the previously omitted copies may become canonical.
+	counts := make(map[string]int)
+	for _, doc := range w.documents {
+		counts[doc.Hash]++
+	}
+	indexedPaths := make(map[string]bool, w.total())
+	for i, c := range w.chunks {
+		if !w.dead[int32(i)] {
+			indexedPaths[documentKey(c.Root, c.Path)] = true
+		}
+	}
+	for _, ch := range changed {
+		key := documentKey(w.opts.Roots[ch.root], ch.rel)
+		if info, ok := w.documents[key]; ok && counts[info.Hash] > 1 && indexedPaths[key] {
+			w.mu.Unlock()
+			w.fullRebuild()
+			return
+		}
+	}
+
+	// Remove stale metadata and chunks first, including duplicate sources that have
+	// no Chunk representation. This keeps edits that preserve their content visible.
+	for _, ch := range changed {
+		delete(w.documents, documentKey(w.opts.Roots[ch.root], ch.rel))
+		w.markDead(ch.root, ch.rel)
+	}
 
 	live := make(map[string]bool, w.total())
-	for i := range w.chunks {
-		if !w.dead[int32(i)] {
-			live[w.chunks[i].Hash] = true
+	canonical := make(map[string]string, len(w.documents))
+	for _, doc := range w.documents {
+		live[doc.Hash] = true
+	}
+	for key, doc := range w.documents {
+		if prior, ok := canonical[doc.Hash]; !ok || w.documentKeyBefore(key, prior) {
+			canonical[doc.Hash] = key
 		}
 	}
-	added := 0
 	for _, ch := range changed {
-		if _, existed := w.stamp[ch.root][ch.rel]; !existed {
-			added++
+		if w.reindexFile(ch.root, ch.rel, live, canonical) {
+			w.mu.Unlock()
+			w.fullRebuild()
+			return
 		}
-		w.markDead(ch.root, ch.rel)
-		w.reindexFile(ch.root, ch.rel, live)
 	}
 	w.stamp = newStamp
-	w.st.Indexed += added
-	w.st.Chunks = w.total()
+	w.refreshStats(newStamp)
 	w.st.Cached = true
 	if len(w.dead) > watchCompactAt {
 		w.compactLocked()
@@ -223,11 +282,64 @@ func (w *Watcher) refresh() {
 	w.saveLocked(newStamp)
 	w.rebuildIndex()
 	ix := w.ix
+	st := w.st
 	w.addDirsLocked()
 	w.mu.Unlock()
 	if w.onChange != nil {
 		w.onChange(ix)
 	}
+	if w.onChangeStats != nil {
+		w.onChangeStats(ix, st)
+	}
+}
+
+func (w *Watcher) refreshStats(stamp map[int]map[string]FileEntry) {
+	indexed := make(map[string]bool)
+	for i, c := range w.chunks {
+		if !w.dead[int32(i)] && c.DocHash != "" {
+			indexed[c.DocHash] = true
+		}
+	}
+	w.st.Files = 0
+	for _, files := range stamp {
+		w.st.Files += len(files)
+	}
+	w.st.Indexed = len(indexed)
+	w.st.Chunks = w.total()
+	unique := make(map[string]bool)
+	for _, doc := range w.documents {
+		unique[doc.Hash] = true
+	}
+	w.st.Duplicates = len(w.documents) - len(unique)
+	w.st.Skipped = w.st.Files - len(w.documents)
+	if w.st.Skipped < 0 {
+		w.st.Skipped = 0
+	}
+	w.st.Chars = 0
+	for _, doc := range w.documents {
+		if indexed[doc.Hash] {
+			w.st.Chars += doc.Chars
+			delete(indexed, doc.Hash)
+		}
+	}
+}
+
+func (w *Watcher) documentKeyBefore(a, b string) bool {
+	rootA, relA, _ := strings.Cut(a, "\x00")
+	rootB, relB, _ := strings.Cut(b, "\x00")
+	index := func(root string) int {
+		for i, candidate := range w.opts.Roots {
+			if filepath.ToSlash(candidate) == root {
+				return i
+			}
+		}
+		return len(w.opts.Roots)
+	}
+	indexA, indexB := index(rootA), index(rootB)
+	if indexA != indexB {
+		return indexA < indexB
+	}
+	return relA < relB
 }
 
 // total 返回未失效的块数，调用方持 w.mu。
@@ -248,23 +360,23 @@ func (w *Watcher) markDead(rootIdx int, rel string) {
 }
 
 // reindexFile 只重切一篇文档，把新块追加到末尾并更新倒排。
-func (w *Watcher) reindexFile(rootIdx int, rel string, live map[string]bool) {
+func (w *Watcher) reindexFile(rootIdx int, rel string, live map[string]bool, canonical map[string]string) bool {
 	root := w.opts.Roots[rootIdx]
 	abs := filepath.Join(root, filepath.FromSlash(rel))
 	ext := strings.ToLower(filepath.Ext(abs))
 	if ext != ".md" && ext != ".html" && ext != ".htm" && ext != ".docx" {
-		return
+		return false
 	}
 	if isHTML(abs) && hasSiblingMarkdown(abs) {
-		return // md 是源，html 不单独入索引
+		return false // md 是源，html 不单独入索引
 	}
 	info, err := os.Stat(abs)
 	if err != nil || info.IsDir() || info.Size() > maxFileBytes {
-		return
+		return false
 	}
 	raw, err := os.ReadFile(abs)
 	if err != nil {
-		return
+		return false
 	}
 	src := string(raw)
 	switch {
@@ -273,12 +385,21 @@ func (w *Watcher) reindexFile(rootIdx int, rel string, live map[string]bool) {
 	case ext == ".docx":
 		converted, err := docxToMarkdown(raw)
 		if err != nil {
-			return
+			return false
 		}
 		src = converted
 	}
 	if strings.TrimSpace(src) == "" {
-		return
+		return false
+	}
+	docHash := hashOf(src)
+	key := documentKey(root, rel)
+	w.documents[key] = DocumentInfo{Hash: docHash, Chars: int64(len([]rune(src)))}
+	if live[docHash] {
+		if first, ok := canonical[docHash]; ok && w.documentKeyBefore(key, first) {
+			return true // 新的全量扫描首选文档更靠前，需要重建以换 canonical source。
+		}
+		return false // 和全量 Load 一样，整篇内容重复时只保留首篇
 	}
 	parts := Split(rel, src)
 	if isHTML(abs) {
@@ -293,36 +414,40 @@ func (w *Watcher) reindexFile(rootIdx int, rel string, live map[string]bool) {
 	for i := range parts {
 		parts[i].Root = root
 		parts[i].Format = FormatOf(rel)
-		if live[parts[i].Hash] {
-			continue // 块级去重，避免同一段知识出现两遍
-		}
-		live[parts[i].Hash] = true
+		parts[i].DocHash = docHash
 		id := int32(len(w.chunks))
 		w.chunks = append(w.chunks, parts[i])
 		for _, t := range dedup(tokenize(parts[i].DocTitle + " " + parts[i].Section + " " + parts[i].Body)) {
 			w.grams[t] = append(w.grams[t], id)
 		}
 	}
+	live[docHash] = true
+	canonical[docHash] = key
+	return false
 }
 
 // fullRebuild 用于删除或大规模变更，仍是一次全量扫描。
 func (w *Watcher) fullRebuild() {
-	chunks, st, err := Load(w.opts)
+	chunks, st, documents, err := LoadDetailed(w.opts)
 	if err != nil {
 		return
 	}
 	grams := NewIndex(chunks).Grams()
 	w.mu.Lock()
-	w.chunks, w.grams, w.st = chunks, grams, st
+	w.chunks, w.grams, w.st, w.documents = chunks, grams, st, documents
 	w.dead = make(map[int32]bool)
 	w.stamp = w.collectPerRoot()
 	w.rebuildIndex()
 	w.saveLocked(w.stamp)
 	w.addDirsLocked()
 	ix := w.ix
+	st = w.st
 	w.mu.Unlock()
 	if w.onChange != nil {
 		w.onChange(ix)
+	}
+	if w.onChangeStats != nil {
+		w.onChangeStats(ix, st)
 	}
 }
 
@@ -367,7 +492,7 @@ func (w *Watcher) saveLocked(stamp map[int]map[string]FileEntry) {
 	st.Cached = true
 	_ = SaveCache(&Cache{
 		Key: w.key, Roots: w.opts.Roots, Stamp: flat,
-		Chunks: chunks, Grams: grams, Stats: st,
+		Documents: w.documents, Chunks: chunks, Grams: grams, Stats: st,
 	}, w.key)
 }
 

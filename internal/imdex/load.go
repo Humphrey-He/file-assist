@@ -28,6 +28,12 @@ type FileEntry struct {
 	Size    int64
 }
 
+// DocumentInfo is the canonicalized content metadata for one readable source file.
+type DocumentInfo struct {
+	Hash  string
+	Chars int64
+}
+
 // Stats 是一次扫描的结果，用于确认索引覆盖了哪些东西。
 type Stats struct {
 	Files      int           // 遇到的 md / html 文件数
@@ -71,7 +77,7 @@ func Collect(opts Options) ([]FileEntry, error) {
 				return nil // md 是源，html 只是它的排版版，避免结果重复
 			}
 			info, err := d.Info()
-			if err != nil || info.Size() > maxFileBytes {
+			if err != nil {
 				return nil
 			}
 			rel, err := filepath.Rel(root, path)
@@ -97,11 +103,20 @@ func Collect(opts Options) ([]FileEntry, error) {
 // 去重的必要性：库里有 AI网关 与 AI网关_迁移前备份 这种整份备份，
 // 不去重会让同一段知识在结果里出现两遍，把真正要的挤下去。
 func Load(opts Options) ([]Chunk, Stats, error) {
+	chunks, st, _, err := LoadDetailed(opts)
+	return chunks, st, err
+}
+
+// LoadDetailed is Load with the canonical content hash of every readable document.
+// The watcher keeps these hashes even for duplicate documents that produced no chunks,
+// so changing or removing the canonical copy can restore the same document as Load.
+func LoadDetailed(opts Options) ([]Chunk, Stats, map[string]DocumentInfo, error) {
 	start := time.Now()
 	var (
 		chunks []Chunk
 		st     Stats
 	)
+	documents := make(map[string]DocumentInfo)
 	skip := make(map[string]struct{}, len(opts.SkipDirs))
 	for _, d := range opts.SkipDirs {
 		skip[d] = struct{}{}
@@ -161,6 +176,7 @@ func Load(opts Options) ([]Chunk, Stats, error) {
 			}
 
 			docHash := hashOf(src)
+			documents[documentKey(root, filepath.ToSlash(rel))] = DocumentInfo{Hash: docHash, Chars: int64(len([]rune(src)))}
 			if _, dup := seen[docHash]; dup {
 				st.Duplicates++
 				return nil
@@ -182,6 +198,7 @@ func Load(opts Options) ([]Chunk, Stats, error) {
 			}
 			for i := range parts {
 				parts[i].Root = root
+				parts[i].DocHash = docHash
 			}
 			chunks = append(chunks, parts...)
 			st.Indexed++
@@ -189,13 +206,17 @@ func Load(opts Options) ([]Chunk, Stats, error) {
 			return nil
 		})
 		if err != nil {
-			return nil, st, err
+			return nil, st, nil, err
 		}
 	}
 
 	st.Chunks = len(chunks)
 	st.Elapsed = time.Since(start)
-	return chunks, st, nil
+	return chunks, st, documents, nil
+}
+
+func documentKey(root, rel string) string {
+	return filepath.ToSlash(root) + "\x00" + filepath.ToSlash(rel)
 }
 
 // ReadAsMarkdown 把任意受支持的文档读成可渲染的 markdown 文本。

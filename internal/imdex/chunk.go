@@ -26,6 +26,7 @@ type Chunk struct {
 	Body     string   // 小节正文
 	Tags     []string // 从目录层级推出的标签
 	Hash     string   // 内容指纹，用于去重
+	DocHash  string   // 整篇规范化文档的指纹，用于增量索引与全量索引保持相同去重语义
 	Line     int      // 正文在源文件里的起始行号（1 起），方便跳转编辑器
 }
 
@@ -82,12 +83,16 @@ func Split(path, source string) []Chunk {
 	)
 
 	flush := func() {
-		body := strings.TrimSpace(strings.Join(buf, "\n"))
+		rawBody := strings.Join(buf, "\n")
 		buf = buf[:0]
+		body := strings.TrimSpace(rawBody)
 		if body == "" {
 			return
 		}
-		out = append(out, buildChunk(path, docTitle, joinSection(h2, h3), body, bodyStart))
+		trimmedPrefix := strings.TrimLeftFunc(rawBody, unicode.IsSpace)
+		prefixBytes := len(rawBody) - len(trimmedPrefix)
+		startLine := bodyStart + strings.Count(rawBody[:prefixBytes], "\n")
+		out = append(out, buildChunks(path, docTitle, joinSection(h2, h3), body, startLine)...)
 	}
 
 	for _, line := range lines {
@@ -154,7 +159,77 @@ func runeLen(s string) int {
 	return n
 }
 
-// buildChunk 组装单块；过长的正文按空行切段，拼到接近上限为止。
+type sectionPart struct {
+	body       string
+	runeOffset int
+}
+
+// buildChunks 组装一节的一个或多个块。按空行分段并在不超过上限的前提下
+// 尽量合并相邻段落；单个超长段落则按 rune 边界硬切，确保尾部内容也能索引。
+func buildChunks(path, docTitle, section, body string, line int) []Chunk {
+	parts := splitSectionBody(body, maxSectionRunes)
+	out := make([]Chunk, 0, len(parts))
+	lineOffset := 0
+	for _, part := range parts {
+		out = append(out, buildChunk(path, docTitle, section, part.body,
+			line+lineOffset))
+		lineOffset += strings.Count(part.body, "\n")
+	}
+	return out
+}
+
+func splitSectionBody(body string, limit int) []sectionPart {
+	if runeLen(body) <= limit {
+		return []sectionPart{{body: body}}
+	}
+
+	var (
+		out         []sectionPart
+		current     strings.Builder
+		currentSize int
+		offset      int
+		start       int
+	)
+	flush := func() {
+		if currentSize == 0 {
+			return
+		}
+		out = append(out, sectionPart{body: current.String(), runeOffset: start})
+		current.Reset()
+		currentSize = 0
+	}
+
+	for _, paragraph := range strings.SplitAfter(body, "\n\n") {
+		r := []rune(paragraph)
+		if len(r) == 0 {
+			continue
+		}
+		if len(r) > limit {
+			flush()
+			for i := 0; i < len(r); i += limit {
+				end := i + limit
+				if end > len(r) {
+					end = len(r)
+				}
+				out = append(out, sectionPart{body: string(r[i:end]), runeOffset: offset + i})
+			}
+			offset += len(r)
+			continue
+		}
+		if currentSize > 0 && currentSize+len(r) > limit {
+			flush()
+		}
+		if currentSize == 0 {
+			start = offset
+		}
+		current.WriteString(paragraph)
+		currentSize += len(r)
+		offset += len(r)
+	}
+	flush()
+	return out
+}
+
 func buildChunk(path, docTitle, section, body string, line int) Chunk {
 	c := Chunk{
 		Path:     filepath.ToSlash(path),
@@ -165,38 +240,8 @@ func buildChunk(path, docTitle, section, body string, line int) Chunk {
 		Tags:     Tags(path),
 		Line:     line,
 	}
-	if runeLen(body) > maxSectionRunes {
-		c.Body = truncateAtParagraph(body, maxSectionRunes)
-	}
-	c.Hash = hashOf(c.DocTitle + "\x00" + c.Section + "\x00" + body)
+	c.Hash = hashOf(c.DocTitle + "\x00" + c.Section + "\x00" + c.Body)
 	return c
-}
-
-// truncateAtParagraph 在不超过 limit 的前提下，尽量在空行处截断。
-func truncateAtParagraph(body string, limit int) string {
-	paras := strings.Split(body, "\n\n")
-	var b strings.Builder
-	used := 0
-	for _, p := range paras {
-		n := runeLen(p)
-		if used > 0 && used+n > limit {
-			break
-		}
-		if used > 0 {
-			b.WriteString("\n\n")
-		}
-		b.WriteString(p)
-		used += n
-	}
-	if b.Len() == 0 {
-		// 单段就超限，硬切
-		r := []rune(body)
-		if len(r) > limit {
-			r = r[:limit]
-		}
-		return string(r)
-	}
-	return b.String()
 }
 
 // mergeSmall 把过短的小节并进前一块，标题取前一块的。
@@ -206,7 +251,8 @@ func mergeSmall(in []Chunk) []Chunk {
 	}
 	out := make([]Chunk, 0, len(in))
 	for _, c := range in {
-		if len(out) > 0 && runeLen(c.Body) < minSectionRunes {
+		if len(out) > 0 && runeLen(c.Body) < minSectionRunes &&
+			runeLen(out[len(out)-1].Body)+2+runeLen(c.Body) <= maxSectionRunes {
 			prev := &out[len(out)-1]
 			prev.Body += "\n\n" + c.Body
 			prev.Hash = hashOf(prev.DocTitle + "\x00" + prev.Section + "\x00" + prev.Body)

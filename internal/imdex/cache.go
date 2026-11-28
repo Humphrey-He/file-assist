@@ -11,20 +11,21 @@ import (
 )
 
 // cacheVersion 在切块、分词、打分或 Chunk 结构变化时递增，旧缓存随之作废。
-const cacheVersion = 7
+const cacheVersion = 8
 
 // Cache 落盘的内容：文件夹清单 + 切好的块 + 倒排表。
 //
 // 倒排也存：一万多块重建要 1.1 秒，读回来约 0.2 秒。代价是文件变大，
 // 但换来的「按回车立刻出结果」值得。每个工作区（文件夹组合）一个文件。
 type Cache struct {
-	Version int
-	Key     string // 文件夹组合的指纹，区分不同工作区
-	Roots   []string
-	Stamp   []FileEntry
-	Chunks  []Chunk
-	Grams   map[string][]int32
-	Stats   Stats // 上次构建的统计，命中缓存时直接复用
+	Version   int
+	Key       string // 文件夹组合的指纹，区分不同工作区
+	Roots     []string
+	Stamp     []FileEntry
+	Documents map[string]DocumentInfo
+	Chunks    []Chunk
+	Grams     map[string][]int32
+	Stats     Stats // 上次构建的统计，命中缓存时直接复用
 }
 
 // Open 是单文件夹入口；多文件夹工作区走 OpenRoots。
@@ -51,13 +52,13 @@ func OpenRoots(roots []string, force bool) ([]Chunk, map[string][]int32, Stats, 
 		}
 	}
 
-	chunks, st, err := Load(opts)
+	chunks, st, documents, err := LoadDetailed(opts)
 	if err != nil {
 		return nil, nil, st, err
 	}
 	grams := NewIndex(chunks).Grams()
 	if stamp, e := Collect(opts); e == nil {
-		_ = SaveCache(&Cache{Key: key, Roots: roots, Stamp: stamp, Chunks: chunks, Grams: grams, Stats: st}, key)
+		_ = SaveCache(&Cache{Key: key, Roots: roots, Stamp: stamp, Documents: documents, Chunks: chunks, Grams: grams, Stats: st}, key)
 	}
 	return chunks, grams, st, nil
 }

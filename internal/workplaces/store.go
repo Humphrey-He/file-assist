@@ -11,7 +11,10 @@ import (
 	"strings"
 )
 
-const version = 1
+const (
+	version              = 1
+	defaultWorkplaceName = "面试库"
+)
 
 // Workplace 是一个具名的扫描范围。
 type Workplace struct {
@@ -51,8 +54,8 @@ func Load() (*Store, error) {
 			return &s, nil
 		}
 	}
-	return &Store{Version: version, Active: "面试库", List: []Workplace{
-		{Name: "面试库", Roots: []string{"D:/面试用"}},
+	return &Store{Version: version, Active: defaultWorkplaceName, List: []Workplace{
+		{Name: defaultWorkplaceName, Roots: []string{"D:/面试用"}},
 	}}, nil
 }
 
@@ -96,8 +99,13 @@ func (s *Store) Names() []string {
 func (s *Store) Switch(name string) error {
 	for _, w := range s.List {
 		if w.Name == name {
+			oldActive := s.Active
 			s.Active = name
-			return s.Save()
+			if err := s.Save(); err != nil {
+				s.Active = oldActive
+				return err
+			}
+			return nil
 		}
 	}
 	return os.ErrNotExist
@@ -120,9 +128,14 @@ func (s *Store) Create(name string, roots []string) error {
 			clean = append(clean, filepath.ToSlash(r))
 		}
 	}
+	oldList, oldActive := cloneList(s.List), s.Active
 	s.List = append(s.List, Workplace{Name: name, Roots: clean})
 	s.Active = name
-	return s.Save()
+	if err := s.Save(); err != nil {
+		s.List, s.Active = oldList, oldActive
+		return err
+	}
+	return nil
 }
 
 // AddRoot 给指定工作区添加一个文件夹根，重复路径忽略。
@@ -141,8 +154,144 @@ func (s *Store) AddRoot(name, root string) error {
 				return nil
 			}
 		}
+		oldRoots := append([]string(nil), s.List[i].Roots...)
 		s.List[i].Roots = append(s.List[i].Roots, root)
-		return s.Save()
+		if err := s.Save(); err != nil {
+			s.List[i].Roots = oldRoots
+			return err
+		}
+		return nil
 	}
 	return os.ErrNotExist
+}
+
+// Rename 更改工作区名称并落盘。默认工作区名称固定，以便配置缺失时仍能回落到同一工作区。
+func (s *Store) Rename(name, newName string) error {
+	name = strings.TrimSpace(name)
+	newName = strings.TrimSpace(newName)
+	if name == "" || newName == "" {
+		return os.ErrInvalid
+	}
+	if name == newName {
+		return nil
+	}
+	if name == defaultWorkplaceName {
+		return os.ErrPermission
+	}
+
+	idx := -1
+	for i, w := range s.List {
+		if w.Name == name {
+			idx = i
+		}
+	}
+	if idx < 0 {
+		return os.ErrNotExist
+	}
+	for i, w := range s.List {
+		if i != idx && w.Name == newName {
+			return os.ErrExist
+		}
+	}
+
+	oldList, oldActive := cloneList(s.List), s.Active
+	s.List[idx].Name = newName
+	if s.Active == name {
+		s.Active = newName
+	}
+	if err := s.Save(); err != nil {
+		s.List, s.Active = oldList, oldActive
+		return err
+	}
+	return nil
+}
+
+// Delete removes a workspace and persists the change. The default workspace is
+// protected, and deleting the active workspace selects the default workspace
+// when available or the first remaining workspace otherwise.
+func (s *Store) Delete(name string) error {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return os.ErrInvalid
+	}
+	if name == defaultWorkplaceName {
+		return os.ErrPermission
+	}
+
+	idx := -1
+	for i, w := range s.List {
+		if w.Name == name {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return os.ErrNotExist
+	}
+	if len(s.List) <= 1 {
+		return os.ErrInvalid
+	}
+
+	oldList, oldActive := cloneList(s.List), s.Active
+	s.List = append(s.List[:idx], s.List[idx+1:]...)
+	if s.Active == name || s.Current() == nil {
+		s.Active = s.List[0].Name
+		for _, w := range s.List {
+			if w.Name == defaultWorkplaceName {
+				s.Active = defaultWorkplaceName
+				break
+			}
+		}
+	}
+	if err := s.Save(); err != nil {
+		s.List, s.Active = oldList, oldActive
+		return err
+	}
+	return nil
+}
+
+// RemoveRoot removes a folder from a workspace. Paths are compared case-insensitively
+// after slash normalization, matching AddRoot's duplicate handling.
+func (s *Store) RemoveRoot(name, root string) error {
+	name = strings.TrimSpace(name)
+	root = strings.Trim(strings.TrimSpace(root), "; ")
+	if name == "" || root == "" {
+		return os.ErrInvalid
+	}
+	root = filepath.ToSlash(root)
+	for i := range s.List {
+		if s.List[i].Name != name {
+			continue
+		}
+		roots := s.List[i].Roots
+		kept := make([]string, 0, len(roots))
+		removed := false
+		for _, existing := range roots {
+			if strings.EqualFold(filepath.ToSlash(strings.TrimSpace(existing)), root) {
+				removed = true
+				continue
+			}
+			kept = append(kept, existing)
+		}
+		if !removed {
+			return os.ErrNotExist
+		}
+
+		oldRoots := append([]string(nil), roots...)
+		s.List[i].Roots = kept
+		if err := s.Save(); err != nil {
+			s.List[i].Roots = oldRoots
+			return err
+		}
+		return nil
+	}
+	return os.ErrNotExist
+}
+
+func cloneList(list []Workplace) []Workplace {
+	cloned := make([]Workplace, len(list))
+	for i, w := range list {
+		cloned[i] = Workplace{Name: w.Name, Roots: append([]string(nil), w.Roots...)}
+	}
+	return cloned
 }

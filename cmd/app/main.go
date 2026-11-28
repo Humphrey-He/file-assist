@@ -231,6 +231,8 @@ func main() {
 func rootHost(cx *core.Scope, store *workplaces.Store, initialState *deckState, initial string) core.Node {
 	state := core.NewSignal(cx, initialState)
 	status := core.NewSignal(cx, "")
+	managerMessage := core.NewSignal(cx, "")
+	managePanel := core.NewSignal(cx, false)
 
 	// 文件监听跟着当前工作区走：切换工作区时关掉旧的，给新的建一个。
 	var (
@@ -287,7 +289,7 @@ func rootHost(cx *core.Scope, store *workplaces.Store, initialState *deckState, 
 				Style: core.Style{FlexGrow: 1, FlexShrink: 1, Width: core.Pct(100)},
 				Children: []core.Node{core.Dynamic(func(cx *core.Scope) core.Node {
 					st := state.Get()
-					return rootView(cx, store, state, status, reload, st, initial)
+					return rootView(cx, store, state, status, managerMessage, managePanel, reload, st, initial)
 				})},
 			},
 			shortcutFooter(cx),
@@ -319,7 +321,16 @@ type hitBatch struct{ items []imdex.Hit }
 // jdBatch 同理：core.Signal 要求 comparable，JD 结果里也有切片。
 type jdBatch struct{ items []imdex.JDItem }
 
-func rootView(cx *core.Scope, store *workplaces.Store, state *core.Signal[*deckState], status *core.Signal[string], reload func([]string), s *deckState, initial string) core.Node {
+// reviewBatch tracks one GUI review session. Skipping advances without grading,
+// matching the CLI review command's skip behavior.
+type reviewBatch struct {
+	cards   []imdex.Chunk
+	index   int
+	graded  int
+	skipped int
+}
+
+func rootView(cx *core.Scope, store *workplaces.Store, state *core.Signal[*deckState], status, managerMessage *core.Signal[string], managePanel *core.Signal[bool], reload func([]string), s *deckState, initial string) core.Node {
 	query := core.NewSignal(cx, initial)
 	tag := core.NewSignal(cx, "")
 	format := core.NewSignal(cx, "")
@@ -333,6 +344,7 @@ func rootView(cx *core.Scope, store *workplaces.Store, state *core.Signal[*deckS
 	centerMode := core.NewSignal(cx, "search")
 	jdText := core.NewSignal(cx, "")
 	jdItems := core.NewSignal(cx, &jdBatch{})
+	review := core.NewSignal(cx, &reviewBatch{})
 	docSearch := textview.NewSearch(cx)
 	docSearch.Open()
 
@@ -463,34 +475,48 @@ func rootView(cx *core.Scope, store *workplaces.Store, state *core.Signal[*deckS
 		run(initial, "", "")
 	}
 
-	// 复习提示条：点一下直接把一张到期卡片填进结果列表。
+	// 复习入口建立本次到期卡片快照，强化池优先；评分沿用共享的 review.json。
 	db, _ := imdex.LoadReviews()
-	now := time.Now()
-	sum := db.Summarize(now)
-	reviewHint := fmt.Sprintf("今日复习 %d 张 · 强化池 %d 张", sum.Due, sum.Weak)
+	reviewHint := core.NewSignal(cx, reviewHintText(db, time.Now()))
+	refreshReviewHint := func() {
+		current, _ := imdex.LoadReviews()
+		reviewHint.Set(reviewHintText(current, time.Now()))
+	}
 	showReview := func() {
-		var pick imdex.Chunk
-		for _, c := range s.chunks {
-			st := db.States[c.Hash]
-			if st == nil || st.Due > now.Unix() {
-				continue
-			}
-			if db.Weak[c.Hash] {
-				pick = c
-				break
-			}
-			if pick.Path == "" {
-				pick = c
-			}
+		current, _ := imdex.LoadReviews()
+		review.Set(&reviewBatch{cards: dueReviewCards(s.chunks, current, time.Now())})
+		centerMode.Set("review")
+	}
+	advanceReview := func(skipped bool) {
+		current := review.Get()
+		next := *current
+		if skipped {
+			next.skipped++
+		} else {
+			next.graded++
 		}
-		if pick.Path == "" {
+		next.index++
+		review.Set(&next)
+	}
+	gradeReview := func(grade imdex.Grade) {
+		current := review.Get()
+		if current.index < 0 || current.index >= len(current.cards) {
 			return
 		}
-		outline.Set("")
-		hits.Set(&hitBatch{items: []imdex.Hit{{Chunk: pick, Score: 1}}})
-		sel.Set(0)
-		docSearch.SetQuery("")
+		db, err := imdex.LoadReviews()
+		if err == nil {
+			db.Mark(current.cards[current.index].Hash, grade, time.Now())
+			err = db.Save()
+		}
+		if err != nil {
+			status.Set("复习进度保存失败: " + err.Error())
+			return
+		}
+		status.Set("")
+		refreshReviewHint()
+		advanceReview(false)
 	}
+	skipReview := func() { advanceReview(true) }
 
 	// JD 索引重建要 1.5 秒，检索模式用不到：首次点「开始匹配」才建，且只建一次。
 	var jdOnce sync.Once
@@ -524,7 +550,7 @@ func rootView(cx *core.Scope, store *workplaces.Store, state *core.Signal[*deckS
 	return core.View{
 		Style: core.Style{Width: core.Pct(100), Height: core.Pct(100), Direction: core.Column},
 		Children: []core.Node{
-			topBar(cx, store, state, status, reload, query, onQuery, searchRef),
+			topBar(cx, store, state, status, managerMessage, managePanel, reload, query, onQuery, searchRef),
 			core.View{
 				Style: core.Style{FlexGrow: 1, FlexShrink: 1, Width: core.Pct(100)},
 				Children: []core.Node{core.View{
@@ -537,6 +563,9 @@ func rootView(cx *core.Scope, store *workplaces.Store, state *core.Signal[*deckS
 						core.Dynamic(func(cx *core.Scope) core.Node {
 							if centerMode.Get() == "jd" {
 								return jdPanel(cx, jdText, jdItems, onJD, onJDPick)
+							}
+							if centerMode.Get() == "review" {
+								return reviewPanel(cx, review, gradeReview, skipReview, func() { centerMode.Set("search") })
 							}
 							return centerPanel(cx, query, format, fold, bodyOpen, hits, sel, outline,
 								reviewHint, func(f string) {
@@ -557,66 +586,152 @@ func rootView(cx *core.Scope, store *workplaces.Store, state *core.Signal[*deckS
 
 // topBar 把搜索框放在主位：左侧工作区选择器，中间大搜索框，右侧状态；
 // 工作区的新建 / 添加文件夹收进「工作区管理」折叠面板，默认不占空间。
-func topBar(cx *core.Scope, store *workplaces.Store, state *core.Signal[*deckState], status *core.Signal[string], reload func([]string), query *core.Signal[string], onQuery func(string), searchRef *core.Ref) core.Node {
+func topBar(cx *core.Scope, store *workplaces.Store, state *core.Signal[*deckState], status, managerMessage *core.Signal[string], manage *core.Signal[bool], reload func([]string), query *core.Signal[string], onQuery func(string), searchRef *core.Ref) core.Node {
 	t := tokens(cx)
 	newName := core.NewSignal(cx, "")
+	renameName := core.NewSignal(cx, "")
 	newRoot := core.NewSignal(cx, "")
+	rootsVersion := core.NewSignal(cx, 0)
 	active := core.NewSignal(cx, store.Active)
-	manage := core.NewSignal(cx, false)
 	chevron := core.NewAnimatedValue(cx, 0)
+	if manage.Get() {
+		chevron.Set(90)
+	}
 	ringOpacity := core.NewAnimatedValue(cx, 0)
 	ringScale := core.NewAnimatedValue(cx, 1)
 
-	actionButton := func(label string, fn func()) core.Node {
-		return core.View{
-			OnPress: func(core.PressEvent) { fn() },
-			StyleFunc: func() core.Style {
-				return interactive(core.Style{Padding: core.Symmetric(t.sp2, t.sp3+4),
-					CornerRadius: t.rSm, Background: colors(cx).accent}, t, true)
-			},
-			Children: []core.Node{core.Text{
-				Content: label,
-				StyleFunc: func() core.Style {
-					return core.Style{FontSize: t.fsCaption, Color: colors(cx).accentText}
-				},
-			}},
-		}
-	}
-
 	configPanel := func(cx *core.Scope) core.Node {
+		managerButton := func(id, label string, color core.Color, fn func()) core.Node {
+			return core.View{
+				TestID:  id,
+				OnPress: func(core.PressEvent) { fn() },
+				StyleFunc: func() core.Style {
+					return interactive(core.Style{Padding: core.Symmetric(t.sp2, t.sp3+4),
+						CornerRadius: t.rSm, Background: ui.Alpha(color, 0.16)}, t, false)
+				},
+				Children: []core.Node{core.Text{Content: label, StyleFunc: func() core.Style {
+					return core.Style{FontSize: t.fsCaption, Color: color}
+				}}},
+			}
+		}
+		setError := func(action string, err error) {
+			managerMessage.Set(action + "失败：" + err.Error())
+		}
+		setSuccess := func(message string) { managerMessage.Set(message) }
+		loadActive := func() {
+			if current := store.Current(); current != nil {
+				active.Set(current.Name)
+				reload(current.Roots)
+			}
+		}
+		controlRow := func(field core.Node, actions ...core.Node) core.Node {
+			children := []core.Node{core.View{Style: core.Style{FlexGrow: 1, FlexShrink: 1, FlexBasis: core.Pt(0)}, Children: []core.Node{field}}}
+			children = append(children, actions...)
+			return core.View{Style: core.Style{Width: core.Pct(100), Direction: core.Row, Gap: t.sp2, AlignItems: core.AlignCenter}, Children: children}
+		}
 		return core.View{
 			StyleFunc: func() core.Style {
 				c := colors(cx)
 				return core.Style{
-					Width: core.Pct(100), Direction: core.Row, Gap: t.sp2,
-					AlignItems: core.AlignCenter, Background: c.side,
+					Width: core.Pct(100), Direction: core.Column, Gap: t.sp2,
+					AlignItems: core.AlignStart, Background: c.side,
 					Padding: core.Symmetric(t.sp3, t.sp3),
 				}
 			},
 			Children: []core.Node{
-				core.View{Style: core.Style{Width: core.Pt(160)}, Children: []core.Node{ui.Input{
-					Value: newName.Get, OnChange: newName.Set, Placeholder: "新工作区名称",
-				}}},
-				actionButton("新建", func() {
-					if store.Create(newName.Get(), nil) == nil {
-						active.Set(store.Active)
-						newName.Set("")
-						reload(store.Current().Roots)
-					}
-				}),
-				core.View{Style: core.Style{Width: core.Pt(320)}, Children: []core.Node{ui.Input{
-					Value: newRoot.Get, OnChange: newRoot.Set, Placeholder: "添加文件夹路径（可多个，分号隔开）",
-				}}},
-				actionButton("添加", func() {
-					name := store.Active
-					for _, r := range strings.Split(newRoot.Get(), ";") {
-						if strings.TrimSpace(r) == "" {
-							continue
+				controlRow(ui.Input{TestID: "workspace-name-input", Value: newName.Get, OnChange: newName.Set, Placeholder: "新工作区名称"},
+					managerButton("workspace-create", "新建", colors(cx).accent, func() {
+						if err := store.Create(newName.Get(), nil); err != nil {
+							setError("新建工作区", err)
+							return
 						}
-						_ = store.AddRoot(name, r)
+						newName.Set("")
+						setSuccess("工作区已创建并切换")
+						loadActive()
+						rootsVersion.Set(rootsVersion.Get() + 1)
+					})),
+				controlRow(ui.Input{TestID: "workspace-rename-input", Value: renameName.Get, OnChange: renameName.Set, Placeholder: "当前工作区的新名称"},
+					managerButton("workspace-rename", "重命名", colors(cx).accent, func() {
+						oldName := store.Active
+						if err := store.Rename(oldName, renameName.Get()); err != nil {
+							setError("重命名工作区", err)
+							return
+						}
+						renameName.Set("")
+						setSuccess("工作区已重命名")
+						loadActive()
+						rootsVersion.Set(rootsVersion.Get() + 1)
+					}),
+					managerButton("workspace-delete", "删除当前工作区", colors(cx).gap, func() {
+						if err := store.Delete(store.Active); err != nil {
+							setError("删除工作区", err)
+							return
+						}
+						setSuccess("工作区已删除")
+						loadActive()
+						rootsVersion.Set(rootsVersion.Get() + 1)
+					})),
+				controlRow(ui.Input{TestID: "workspace-root-input", Value: newRoot.Get, OnChange: newRoot.Set, Placeholder: "添加文件夹路径（多个用 ; 隔开）"},
+					managerButton("workspace-add-root", "添加目录", colors(cx).accent, func() {
+						name := store.Active
+						var roots []string
+						for _, root := range strings.Split(newRoot.Get(), ";") {
+							root = strings.TrimSpace(root)
+							if root == "" {
+								continue
+							}
+							info, err := os.Stat(root)
+							if err != nil {
+								setError("添加目录", fmt.Errorf("%s：%w", root, err))
+								return
+							}
+							if !info.IsDir() {
+								setError("添加目录", fmt.Errorf("%s 不是文件夹", root))
+								return
+							}
+							roots = append(roots, root)
+						}
+						if len(roots) == 0 {
+							setError("添加目录", os.ErrInvalid)
+							return
+						}
+						for _, root := range roots {
+							if err := store.AddRoot(name, root); err != nil {
+								setError("添加目录", err)
+								return
+							}
+						}
+						newRoot.Set("")
+						setSuccess("目录已添加；重复路径会自动忽略")
+						loadActive()
+						rootsVersion.Set(rootsVersion.Get() + 1)
+					})),
+				core.Text{ContentFunc: managerMessage.Get, StyleFunc: func() core.Style {
+					return core.Style{FontSize: t.fsCaption, Color: colors(cx).warnText}
+				}},
+				core.Dynamic(func(cx *core.Scope) core.Node {
+					_ = rootsVersion.Get()
+					current := store.Current()
+					if current == nil || len(current.Roots) == 0 {
+						return core.Text{Content: "当前工作区还没有目录。", Style: core.Style{FontSize: t.fsCaption, Color: colors(cx).muted}}
 					}
-					newRoot.Set("")
-					reload(store.Current().Roots)
+					rows := make([]core.Node, 0, len(current.Roots))
+					for _, root := range current.Roots {
+						root := root
+						rows = append(rows, core.View{Style: core.Style{Width: core.Pct(100), Direction: core.Row, Gap: t.sp2, AlignItems: core.AlignCenter}, Children: []core.Node{
+							core.Text{Content: root, Style: core.Style{FlexGrow: 1, FlexShrink: 1, FontSize: t.fsCaption, Color: colors(cx).muted}},
+							managerButton("workspace-remove-root", "移除", colors(cx).gap, func() {
+								if err := store.RemoveRoot(store.Active, root); err != nil {
+									setError("移除目录", err)
+									return
+								}
+								setSuccess("目录已移除")
+								loadActive()
+								rootsVersion.Set(rootsVersion.Get() + 1)
+							}),
+						}})
+					}
+					return core.View{Style: core.Style{Width: core.Pct(100), Direction: core.Column, Gap: t.sp1}, Children: rows}
 				}),
 			},
 		}
@@ -1052,6 +1167,115 @@ func jdRow(cx *core.Scope, items *core.Signal[*jdBatch], onPick func(int), i int
 	}
 }
 
+func reviewHintText(db *imdex.ReviewDB, now time.Time) string {
+	if db == nil {
+		return "今日复习 0 张 · 强化池 0 张"
+	}
+	sum := db.Summarize(now)
+	return fmt.Sprintf("今日复习 %d 张 · 强化池 %d 张", sum.Due, sum.Weak)
+}
+
+func dueReviewCards(chunks []imdex.Chunk, db *imdex.ReviewDB, now time.Time) []imdex.Chunk {
+	if db == nil {
+		return nil
+	}
+	var weak, regular []imdex.Chunk
+	for _, c := range chunks {
+		st := db.States[c.Hash]
+		if st == nil || st.Due > now.Unix() {
+			continue
+		}
+		if db.Weak[c.Hash] {
+			weak = append(weak, c)
+		} else {
+			regular = append(regular, c)
+		}
+	}
+	return append(weak, regular...)
+}
+
+func reviewPanel(cx *core.Scope, session *core.Signal[*reviewBatch], grade func(imdex.Grade), skip, close func()) core.Node {
+	t, c := tokens(cx), colors(cx)
+	current := func() *reviewBatch { return session.Get() }
+	finished := func() bool { return current().index >= len(current().cards) }
+	card := func() imdex.Chunk {
+		r := current()
+		if r.index < 0 || r.index >= len(r.cards) {
+			return imdex.Chunk{}
+		}
+		return r.cards[r.index]
+	}
+	button := func(id, label string, action func(), color core.Color) core.Node {
+		return core.View{
+			TestID:  id,
+			OnPress: func(core.PressEvent) { action() },
+			StyleFunc: func() core.Style {
+				return interactive(core.Style{Padding: core.Symmetric(t.sp3, t.sp4), CornerRadius: t.rMd,
+					Background: ui.Alpha(color, 0.16)}, t, false)
+			},
+			Children: []core.Node{core.Text{Content: label, StyleFunc: func() core.Style {
+				return core.Style{FontSize: t.fsBody, FontWeight: core.FontWeightSemibold, Color: color}
+			}}},
+		}
+	}
+	return core.View{
+		StyleFunc: func() core.Style {
+			return core.Style{FlexGrow: centerGrow, FlexShrink: 1, Height: core.Pct(100),
+				Padding: core.All(t.sp4), Gap: t.sp3, Background: c.bg}
+		},
+		Children: []core.Node{
+			core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: t.sp3}, Children: []core.Node{
+				core.Text{Content: "复习", Style: core.Style{FontSize: t.fsHero, FontWeight: core.FontWeightSemibold, Color: c.text}},
+				core.Text{ContentFunc: func() string {
+					r := current()
+					if len(r.cards) == 0 {
+						return ""
+					}
+					return fmt.Sprintf("%d / %d", min(r.index+1, len(r.cards)), len(r.cards))
+				}, Style: core.Style{FontSize: t.fsMeta, Color: c.muted}},
+			}},
+			core.Show{When: finished, Then: func(cx *core.Scope) core.Node {
+				r := current()
+				message := "今天没有到期的卡片。"
+				if len(r.cards) > 0 {
+					message = fmt.Sprintf("本轮完成：已评分 %d 张 · 跳过 %d 张", r.graded, r.skipped)
+				}
+				return core.View{Style: core.Style{FlexGrow: 1, Width: core.Pct(100), Direction: core.Column,
+					AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter, Gap: t.sp4}, Children: []core.Node{
+					core.Text{Content: "复习完成", Style: core.Style{FontSize: t.fsHero, FontWeight: core.FontWeightSemibold, Color: c.text}},
+					core.Text{Content: message, Style: core.Style{FontSize: t.fsBody, Color: c.muted}},
+					button("review-close", "返回检索", close, c.accent),
+				}}
+			}, Else: func(cx *core.Scope) core.Node {
+				r := current()
+				return core.View{Style: core.Style{FlexGrow: 1, Width: core.Pct(100), Direction: core.Column,
+					Gap: t.sp3, Background: c.surface, Padding: core.All(t.sp4), CornerRadius: t.rLg}, Children: []core.Node{
+					core.Text{TestID: "review-section", ContentFunc: func() string { return card().Section }, MaxLines: 3, Style: core.Style{FontSize: t.fsTitle, FontWeight: core.FontWeightSemibold, Color: c.text}},
+					core.Text{ContentFunc: func() string {
+						item := card()
+						if item.Line > 0 {
+							return fmt.Sprintf("%s:%d", item.Path, item.Line)
+						}
+						return item.Path
+					}, Style: core.Style{FontSize: t.fsCaption, FontFamily: core.FontMonospace, Color: c.muted}},
+					core.Scroll{Style: core.Style{FlexGrow: 1, Width: core.Pct(100)}, Children: []core.Node{
+						core.Text{TestID: "review-body", ContentFunc: func() string { return card().Body }, Style: core.Style{FontSize: t.fsBody, Color: c.text, LineHeight: 21, Width: core.Pct(100)}},
+					}},
+					core.Text{Content: func() string {
+						return fmt.Sprintf("已评分 %d · 已跳过 %d", r.graded, r.skipped)
+					}(), Style: core.Style{FontSize: t.fsCaption, Color: c.muted}},
+					core.View{Style: core.Style{Direction: core.Row, Gap: t.sp2, AlignItems: core.AlignCenter, Wrap: core.Wrap}, Children: []core.Node{
+						button("review-again", "Again · 不会", func() { grade(imdex.Again) }, c.gap),
+						button("review-hard", "Hard · 模糊", func() { grade(imdex.Hard) }, c.weak),
+						button("review-good", "Good · 会了", func() { grade(imdex.Good) }, c.hard),
+						button("review-skip", "Skip · 跳过", skip, c.muted),
+					}},
+				}}
+			}},
+		},
+	}
+}
+
 func truncate(s string, n int) string {
 	r := []rune(s)
 	if len(r) <= n {
@@ -1062,7 +1286,7 @@ func truncate(s string, n int) string {
 
 // centerPanel 是中栏：格式筛选、复习提示、标题命中 / 正文命中上下两栏。
 // 搜索框已在顶栏，这里只负责结果。两栏共用 sel，点任意一条都会送进右栏。
-func centerPanel(cx *core.Scope, query, format *core.Signal[string], fold, bodyOpen *core.Signal[bool], hits *core.Signal[*hitBatch], sel *core.Signal[int], outline *core.Signal[string], reviewHint string, onFormat func(string), onFold func(), onReview func(), titleRef, bodyRef *core.Ref) core.Node {
+func centerPanel(cx *core.Scope, query, format *core.Signal[string], fold, bodyOpen *core.Signal[bool], hits *core.Signal[*hitBatch], sel *core.Signal[int], outline *core.Signal[string], reviewHint *core.Signal[string], onFormat func(string), onFold func(), onReview func(), titleRef, bodyRef *core.Ref) core.Node {
 	t := tokens(cx)
 	// indices 返回某一组在 hits.items 里的原始下标，保证两栏共用同一个 sel。
 	indices := func(title bool) []int {
@@ -1264,13 +1488,14 @@ func centerPanel(cx *core.Scope, query, format *core.Signal[string], fold, bodyO
 				},
 			},
 			core.View{
+				TestID:  "review-entry",
 				OnPress: func(core.PressEvent) { onReview() },
 				StyleFunc: func() core.Style {
 					return interactive(core.Style{Padding: core.Symmetric(t.sp2, t.sp3),
 						CornerRadius: t.rSm, Background: colors(cx).warnBg}, t, false)
 				},
 				Children: []core.Node{core.Text{
-					Content: reviewHint,
+					ContentFunc: reviewHint.Get,
 					StyleFunc: func() core.Style {
 						return core.Style{FontSize: t.fsCaption, Color: colors(cx).warnText}
 					},

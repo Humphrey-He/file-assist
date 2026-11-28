@@ -44,9 +44,9 @@ type rpcResponse struct {
 type server struct {
 	ix       atomic.Pointer[imdex.Index] // 文件监听更新时整体替换，读写无锁
 	jdMu     sync.Mutex
-	jdix     *imdex.Index    // 不含 JD/投递材料的证据索引，首次 jd_match 才建
-	jdSource *imdex.Index    // jdix 是基于哪份索引建的
-	st       imdex.Stats
+	jdix     *imdex.Index                // 不含 JD/投递材料的证据索引，首次 jd_match 才建
+	jdSource *imdex.Index                // jdix 是基于哪份索引建的
+	st       atomic.Pointer[imdex.Stats] // 文件监听更新后同步替换索引统计
 }
 
 // jdIndex 按需建 JD 证据索引：重建倒排要 1.5 秒，不该拖慢每次握手启动。
@@ -75,14 +75,16 @@ func main() {
 	if db, err := imdex.LoadReviews(); err == nil {
 		ix.ApplyReview(db)
 	}
-	s := &server{st: st}
+	s := &server{}
 	s.ix.Store(ix)
+	s.st.Store(&st)
 	fmt.Fprintf(os.Stderr, "interview-deck MCP ready: %d 篇 / %d 块（缓存=%v）\n",
 		st.Indexed, st.Chunks, st.Cached)
 
 	// 文档改动后自动替换索引；JD 索引按 source 指针判断是否过期。
-	w, err := imdex.NewWatcherWith([]string{*root}, chunks, ix.Grams(), st, func(next *imdex.Index) {
+	w, err := imdex.NewWatcherWithStats([]string{*root}, chunks, ix.Grams(), st, func(next *imdex.Index, nextStats imdex.Stats) {
 		s.ix.Store(next)
+		s.st.Store(&nextStats)
 		fmt.Fprintln(os.Stderr, "interview-deck MCP: 检测到文档变化，索引已更新")
 	})
 	if err != nil {
@@ -393,8 +395,12 @@ func (s *server) callTool(name string, args map[string]any) (string, bool) {
 	case "stats":
 		db, _ := imdex.LoadReviews()
 		sum := db.Summarize(time.Now())
+		st := s.st.Load()
+		if st == nil {
+			st = &imdex.Stats{}
+		}
 		return fmt.Sprintf("索引 %d 篇 / %d 块 / %d 字（缓存=%v）\n复习：跟踪 %d 张 · 到期 %d 张 · 强化池 %d 张 · 已掌握 %d 张",
-			s.st.Indexed, s.st.Chunks, s.st.Chars, s.st.Cached,
+			st.Indexed, st.Chunks, st.Chars, st.Cached,
 			sum.Tracked, sum.Due, sum.Weak, sum.Mastered), false
 
 	default:
